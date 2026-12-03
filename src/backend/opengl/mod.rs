@@ -292,13 +292,13 @@ mod tests {
         }
     }
 
-    fn has_non_background_pixels(
+    fn read_pixels_rgba(
         gl: &glow::Context,
         x: i32,
         y: i32,
         width: i32,
         height: i32,
-    ) -> bool {
+    ) -> Vec<u8> {
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
@@ -313,12 +313,28 @@ mod tests {
             );
             assert_eq!(gl.get_error(), glow::NO_ERROR);
         }
-        // Clear color (0.1, 0.1, 0.1, 1.0) -> ~(26, 26, 26, 255)
         pixels
+    }
+
+    fn has_non_background_pixels(
+        gl: &glow::Context,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        // Clear color (0.1, 0.1, 0.1, 1.0) -> ~(26, 26, 26, 255)
+        read_pixels_rgba(gl, x, y, width, height)
             .as_chunks::<4>()
             .0
             .iter()
             .any(|px| px[0] > 40 || px[1] > 40 || px[2] > 40)
+    }
+
+    fn read_screen_pixel(gl: &glow::Context, fb_height: i32, x: i32, y: i32) -> [u8; 4] {
+        read_pixels_rgba(gl, x, fb_height - 1 - y, 1, 1)
+            .try_into()
+            .unwrap()
     }
 
     #[test]
@@ -621,6 +637,104 @@ mod tests {
             gl.delete_program(program);
         }
 
+        assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
+    }
+
+    #[test]
+    fn renders_canvas_primitives_and_resets_each_frame() {
+        let _lock = crate::IMGUI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let wnd = TestGlContext::new(320, 240);
+        let gl = load_gl_context().expect("load active WGL context");
+        let mut session = FrameSession::new(OpenGlPresenter::new).expect("init OpenGL presenter");
+
+        let size = wnd.client_size();
+        let (w, h) = (size[0] as i32, size[1] as i32);
+        let red = crate::Color::rgba8(255, 0, 0, 255);
+        let green = crate::Color::rgba8(0, 255, 0, 255);
+        let blue = crate::Color::rgba8(0, 0, 255, 255);
+        let yellow = crate::Color::rgba8(255, 255, 0, 255);
+
+        // Frame 1: draw line, outline rect, filled rect, and text together.
+        clear_default_framebuffer(&gl, w, h);
+        let menu_opened = session
+            .render_frame(size, &[], |ctx| {
+                let canvas = ctx.canvas();
+                canvas.line([20.0, 20.0], [120.0, 20.0], red, 4.0);
+                canvas.rect([20.0, 50.0], [100.0, 110.0], green, 4.0);
+                canvas.rect_filled([140.0, 50.0], [220.0, 110.0], blue);
+                canvas.text([20.0, 140.0], yellow, "HELLO");
+            })
+            .expect("canvas frame 1");
+        assert!(!menu_opened);
+
+        // Red line at (70, 20).
+        let line_px = read_screen_pixel(&gl, h, 70, 20);
+        assert!(line_px[0] > 200 && line_px[1] < 40 && line_px[2] < 40, "line_px={line_px:?}");
+
+        // Green outline rect border at (60, 51), hollow center at (60, 80).
+        let rect_edge_px = read_screen_pixel(&gl, h, 60, 51);
+        assert!(
+            rect_edge_px[0] < 40 && rect_edge_px[1] > 200 && rect_edge_px[2] < 40,
+            "rect_edge_px={rect_edge_px:?}"
+        );
+        let rect_inside_px = read_screen_pixel(&gl, h, 60, 80);
+        assert!(
+            rect_inside_px[0] < 40 && rect_inside_px[1] < 40 && rect_inside_px[2] < 40,
+            "rect_inside_px={rect_inside_px:?}"
+        );
+
+        // Blue filled rect center at (180, 80).
+        let filled_px = read_screen_pixel(&gl, h, 180, 80);
+        assert!(
+            filled_px[0] < 40 && filled_px[1] < 40 && filled_px[2] > 200,
+            "filled_px={filled_px:?}"
+        );
+
+        // Yellow text region around (20..100, 138..160) has yellow pixels (R & G bright, B dark).
+        let text_pixels = read_pixels_rgba(&gl, 20, h - 160, 80, 22);
+        assert!(
+            text_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 180 && px[1] > 180 && px[2] < 40),
+            "expected yellow text pixels in text bounding box"
+        );
+
+        // Frame 2: omit line, outline rect, and text; keep filled rect and overlap its right half with a menu window.
+        clear_default_framebuffer(&gl, w, h);
+        let menu_opened = session
+            .render_frame(size, &[], |ctx| {
+                ctx.canvas().rect_filled([140.0, 50.0], [220.0, 110.0], blue);
+                ctx.menu(|ui| {
+                    ui.window("Z-Order Check")
+                        .position([180.0, 40.0], dear_imgui_rs::Condition::Always)
+                        .size([100.0, 90.0], dear_imgui_rs::Condition::Always)
+                        .build(|| ui.text("Menu on top"));
+                });
+            })
+            .expect("canvas frame 2");
+        assert!(menu_opened);
+
+        // Omitted primitives must be gone (back to clear background ~(26, 26, 26)).
+        assert!(!has_non_background_pixels(&gl, 15, h - 25, 110, 10));
+        assert!(!has_non_background_pixels(&gl, 15, h - 115, 90, 70));
+        assert!(!has_non_background_pixels(&gl, 20, h - 160, 80, 22));
+        // Uncovered left half of the kept filled rect stays bright blue; overlapped right half is covered by menu.
+        let kept_px = read_screen_pixel(&gl, h, 160, 80);
+        assert!(
+            kept_px[0] < 40 && kept_px[1] < 40 && kept_px[2] > 200,
+            "kept_px={kept_px:?}"
+        );
+        let covered_px = read_screen_pixel(&gl, h, 200, 80);
+        assert!(
+            covered_px[2] < 100,
+            "expected menu window to cover blue canvas rect, covered_px={covered_px:?}"
+        );
+
+        session.destroy();
         assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
     }
 
