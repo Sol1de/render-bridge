@@ -7,6 +7,11 @@ rust-version = "1.95"
 [features]
 default = ["opengl"]
 opengl = ["dep:dear-imgui-glow", "dep:glow"]
+test-harness = ["opengl"]
+
+[[example]]
+name = "opengl_test"
+required-features = ["test-harness"]
 
 [dependencies]
 dear-imgui-rs = "0.23"

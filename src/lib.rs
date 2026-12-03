@@ -49,6 +49,42 @@ pub fn is_installed() -> bool {
     state::is_installed()
 }
 
+// shortcut: temporary harness until REN-4 hooks wglSwapBuffers, remove in REN-4/REN-7
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub mod test_harness {
+    use crate::FrameContext;
+    use crate::backend::FrameSession;
+    use crate::backend::opengl::OpenGlPresenter;
+
+    /// Temporary OpenGL host harness for validating `render-bridge` rendering before `wglSwapBuffers` hooking.
+    pub struct TestHost {
+        session: FrameSession<OpenGlPresenter>,
+    }
+
+    impl TestHost {
+        pub fn new() -> Result<Self, String> {
+            Ok(Self {
+                session: FrameSession::new(OpenGlPresenter::new)?,
+            })
+        }
+
+        pub fn render_frame<F>(&mut self, viewport: [f32; 2], build: F) -> Result<bool, String>
+        where
+            F: FnOnce(&mut FrameContext<'_>),
+        {
+            self.session.render_frame(viewport, &[], build)
+        }
+
+        pub fn destroy(&mut self) {
+            self.session.destroy();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static IMGUI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +212,7 @@ mod tests {
 
     #[test]
     fn frame_context_canvas_and_menu() {
+        let _lock = IMGUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut imgui_ctx = imgui::Context::create();
         imgui_ctx.set_ini_filename(None::<&str>).expect("disable ini file");
         imgui_ctx.io_mut().set_display_size([800.0, 600.0]);
