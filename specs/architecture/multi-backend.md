@@ -1,61 +1,61 @@
-# Abstraction interne multi-backend
+# Internal Multi-Backend Abstraction
 
-## Objectif
+## Goal
 
-Isoler tout ce qui dépend d’une API graphique (OpenGL aujourd’hui, Vulkan ensuite) derrière une frontière interne claire, tout en partageant :
-- l’API publique (`install`, `stop`, `FrameContext`, `Canvas`) ;
-- la gestion du `dear_imgui_rs::Context` et la construction de la `DrawData` ;
-- la gestion des entrées fenêtre (`WndProc` Windows) ;
-- la machine à états du cycle de vie et la protection `catch_unwind`.
+Isolate everything specific to a graphics API (OpenGL today, Vulkan later) behind a clean internal boundary while sharing:
+- the public API (`install`, `stop`, `FrameContext`, `Canvas`);
+- `dear_imgui_rs::Context` lifecycle and `DrawData` generation;
+- Windows window input handling (`WndProc`);
+- lifecycle state machine and `catch_unwind` FFI protection.
 
 ---
 
-## Organisation des modules
+## Module Layout
 
 ```text
 src/
-├── lib.rs                 # API publique, ré-export `imgui`, orchestration install/stop
-├── canvas.rs              # Canvas, Color, traduction commandes -> BackgroundDrawList
+├── lib.rs                 # Public API, `imgui` re-export, install/stop orchestration
+├── canvas.rs              # Canvas, Color, command -> BackgroundDrawList translation
 ├── frame.rs               # FrameContext, viewport, delta_time, KeyEvent
-├── state.rs               # Machine à états globale, synchronisation, drain au stop()
+├── state.rs               # Global state machine, synchronization, stop() drain
 ├── input/
-│   ├── mod.rs             # Tampon KeyEvent, état menu_open, routage ImGui
-│   └── win32_wndproc.rs   # Sous-classage SetWindowLongPtrW unique, WM_INPUT, WM_SETCURSOR
+│   ├── mod.rs             # KeyEvent buffer, menu_open state, ImGui input routing
+│   └── win32_wndproc.rs   # Single SetWindowLongPtrW subclassing, WM_INPUT, WM_SETCURSOR
 └── backend/
-    ├── mod.rs             # Trait Presenter + sélection/détection du backend actif
+    ├── mod.rs             # Presenter trait + active backend detection/selection
     ├── opengl/
-    │   ├── mod.rs         # Cycle de vie du présentateur OpenGL
-    │   ├── hook.rs        # Detour sur opengl32.dll!wglSwapBuffers
-    │   └── gl_state.rs    # Garde RAII de sauvegarde/restauration d'état OpenGL
-    └── vulkan/            # (Futur — REN-9, derrière feature `vulkan`)
+    │   ├── mod.rs         # OpenGL presenter lifecycle
+    │   ├── hook.rs        # Detour on opengl32.dll!wglSwapBuffers
+    │   └── gl_state.rs    # RAII OpenGL state save/restore guard
+    └── vulkan/            # (Future — REN-9, gated behind `vulkan` feature)
 ```
 
 ---
 
-## Trait interne `Presenter`
+## Internal `Presenter` Trait
 
-Chaque backend implémente un contrat interne minimal (non exposé dans l’API publique) :
+Each backend implements a minimal internal contract (not exposed in the public API):
 
 ```rust
 pub(crate) trait Presenter {
-    /// Prépare/envoie la DrawData Dear ImGui dans la cible graphique courante
-    /// en garantissant la restauration de l'état graphique de l'hôte.
+    /// Submits Dear ImGui DrawData to the active graphics target
+    /// while guaranteeing restoration of the host graphics state.
     fn render(&mut self, draw_data: &dear_imgui_rs::DrawData) -> Result<(), String>;
 
-    /// Libère explicitement les ressources GPU du backend.
-    /// Doit être appelé sur le thread / contexte graphique valide.
+    /// Explicitly releases backend GPU resources.
+    /// Must be called on the valid graphics thread / context.
     fn destroy(&mut self);
 }
 ```
 
-### Ce qui reste dans le cœur commun (partagé OpenGL & Vulkan)
-1. Mise à jour de `ImGuiIO` (`DisplaySize`, `DeltaTime`, entrées collectées).
+### Shared Core Pipeline (OpenGL & Vulkan)
+1. Update `ImGuiIO` (`DisplaySize`, `DeltaTime`, buffered inputs).
 2. `imgui_ctx.new_frame()`.
-3. Appel du callback client (remplissage `Canvas` + éventuel `menu(&mut ui)`).
-4. Mise à jour du flag `menu_open` + états `WantCaptureMouse` / `WantCaptureKeyboard` pour `WndProc`.
-5. `imgui_ctx.render()` → obtention de `&DrawData`.
-6. Délégation du rendu GPU à `presenter.render(draw_data)`.
+3. Invoke the client callback (populate `Canvas` + optional `menu(&mut ui)`).
+4. Update `menu_open` and `WantCaptureMouse` / `WantCaptureKeyboard` flags for `WndProc`.
+5. `imgui_ctx.render()` → obtain `&DrawData`.
+6. Delegate GPU submission to `presenter.render(draw_data)`.
 
-### Détection du backend à l’installation
-- En phase 1 (`feature = "opengl"` uniquement) : `install()` résout `opengl32.dll!wglSwapBuffers`. S’il est absent du processus, `install()` retourne `Err(Error::UnsupportedBackend)`.
-- Quand Vulkan sera ajouté, `backend::select()` choisira le présentateur actif selon les modules/API graphiques détectés dans le processus, sans changement de signature publique.
+### Backend Detection on Install
+- In phase 1 (`feature = "opengl"` only): `install()` resolves `opengl32.dll!wglSwapBuffers`. If absent from the process, `install()` returns `Err(Error::UnsupportedBackend)`.
+- When Vulkan is added, `backend::select()` selects the active presenter based on the graphics modules/APIs present in the process without changing the public signature.

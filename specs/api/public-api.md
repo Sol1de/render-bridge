@@ -1,71 +1,71 @@
-# API publique & cycle de vie
+# Public API & Lifecycle
 
-## Points d’entrée
+## Entry Points
 
-La crate expose une API minimale et indépendante du backend graphique, plus un ré-export de `dear_imgui_rs` (pour garantir la correspondance de version sur `&mut Ui` côté client).
+The crate exposes a minimal, graphics-API-agnostic API along with a re-export of `dear_imgui_rs` (ensuring version alignment on `&mut Ui` on the client side).
 
 ```rust
 pub use dear_imgui_rs as imgui;
 
-/// Installe le hook de présentation et enregistre le callback de rendu.
-/// Ne doit jamais être appelé depuis `DllMain`.
+/// Installs the presentation hook and registers the render callback.
+/// Must never be called from `DllMain`.
 pub fn install<F>(callback: F) -> Result<(), Error>
 where
     F: FnMut(&mut FrameContext<'_>) + Send + 'static;
 
-/// Demande l'arrêt, libère les ressources GPU sur le thread graphique,
-/// retire tous les hooks (présentation + WndProc) et attend la fin des
-/// appels en cours afin d'autoriser le déchargement de la DLL.
+/// Requests shutdown, frees GPU resources on the graphics thread,
+/// removes all hooks (presentation + WndProc), and waits for in-flight
+/// calls to finish so the DLL can safely be unloaded.
 pub fn stop() -> Result<(), Error>;
 
-/// Indique si le bridge est actuellement installé et actif.
+/// Returns whether the bridge is currently installed and active.
 pub fn is_installed() -> bool;
 ```
 
-### Idempotence et réinstallation
-- Appeler `install()` alors que le bridge est déjà installé retourne `Err(Error::AlreadyInstalled)` sans poser de second hook ni dupliquer le callback.
-- Appeler `stop()` alors que rien n’est installé est un no-op sûr (`Ok(())`).
-- Après un `stop()` réussi, un nouvel appel à `install()` doit fonctionner proprement.
+### Idempotency and Reinstallation
+- Calling `install()` while the bridge is already installed returns `Err(Error::AlreadyInstalled)` without adding a second hook or duplicating the callback.
+- Calling `stop()` when nothing is installed is a safe no-op (`Ok(())`).
+- After a successful `stop()`, calling `install()` again must work cleanly.
 
 ---
 
 ## `FrameContext`
 
-Le callback client est exécuté à chaque frame exploitable sur le thread graphique de l’application hôte. Il reçoit un `FrameContext<'_>` éphémère qui porte uniquement ce dont le client a besoin pour dessiner la frame courante :
+The client callback runs on every usable frame on the host application's graphics thread. It receives an ephemeral `FrameContext<'_>` carrying only what the client needs to draw the current frame:
 
 ```rust
-pub struct FrameContext<'a> { /* interne */ }
+pub struct FrameContext<'a> { /* internal */ }
 
 impl<'a> FrameContext<'a> {
-    /// Taille courante de la zone client / framebuffer en pixels `(largeur, hauteur)`.
-    /// Indispensable côté client pour projeter des coordonnées 3D -> 2D.
+    /// Current client area / framebuffer size in pixels `(width, height)`.
+    /// Required on the client side to project 3D world coordinates to 2D screen coordinates.
     pub fn viewport(&self) -> [f32; 2];
 
-    /// Temps écoulé depuis la frame précédente, en secondes (borné pour éviter
-    /// les valeurs nulles ou aberrantes après une pause).
+    /// Elapsed time since the previous frame in seconds (clamped to avoid
+    /// zero or extreme values after a pause).
     pub fn delta_time(&self) -> f32;
 
-    /// Événements clavier captés depuis la frame précédente.
-    /// Permet au client de gérer librement son raccourci d'ouverture/fermeture de menu.
+    /// Keyboard transitions captured since the previous frame.
+    /// Allows the client to handle its own menu toggle shortcut.
     pub fn key_events(&self) -> &[KeyEvent];
 
-    /// Accès au canevas 2D de la frame (primitives : lignes, rectangles, texte).
+    /// Access to the 2D frame canvas (primitives: lines, rectangles, text).
     pub fn canvas(&mut self) -> &mut Canvas<'_>;
 
-    /// Ouvre le bloc menu ImGui pour cette frame et expose directement `&mut imgui::Ui`.
-    /// Si cette méthode n'est pas appelée sur la frame, aucun menu n'est considéré ouvert
-    /// et les entrées souris/clavier ne sont pas capturées.
+    /// Opens the ImGui menu block for this frame and directly exposes `&mut imgui::Ui`.
+    /// If not called during the frame, no menu is considered open and mouse/keyboard
+    /// input is not captured.
     pub fn menu<R>(&mut self, build: impl FnOnce(&mut imgui::Ui) -> R) -> R;
 }
 ```
 
-### Événements touches (`KeyEvent`)
-`render-bridge` ne décide pas du raccourci du menu. Il accumule entre deux frames les transitions clavier reçues dans `WndProc` et les livre au client dans `key_events()` (puis vide le tampon à la fin de la frame) :
+### Key Events (`KeyEvent`)
+`render-bridge` does not own the menu shortcut. It buffers keyboard transitions received in `WndProc` between frames, delivers them to the client via `key_events()`, and clears the buffer at the end of the frame:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyEvent {
-    /// Code touche virtuel Windows (ex. VK_INSERT, VK_RSHIFT) ou enum découplé mappé dessus.
+    /// Windows virtual-key code (e.g. VK_INSERT, VK_RSHIFT) or a decoupled enum mapped from it.
     pub key: KeyCode,
     pub pressed: bool,
     pub repeat: bool,
@@ -74,7 +74,7 @@ pub struct KeyEvent {
 
 ---
 
-## Erreurs publiques
+## Public Errors
 
 ```rust
 #[derive(Debug, thiserror::Error)]
@@ -88,14 +88,14 @@ pub enum Error {
 }
 ```
 
-- En phase 1 (OpenGL uniquement), si le module `opengl32.dll` ou `wglSwapBuffers` est introuvable dans le processus, `install()` retourne `Err(Error::UnsupportedBackend)`.
-- Les erreurs internes de rendu sur une frame donnée ne remontent pas via `install()` : elles sont journalisées via la façade `log` et la frame est ignorée sans bloquer la présentation d’origine.
+- In phase 1 (OpenGL only), if `opengl32.dll` or `wglSwapBuffers` cannot be found in the process, `install()` returns `Err(Error::UnsupportedBackend)`.
+- Per-frame internal rendering failures do not propagate through `install()`: they are logged via the `log` facade and the frame is skipped without blocking original presentation.
 
 ---
 
-## Contrat de concurrence
+## Concurrency Contract
 
-- `install()` et `stop()` sont appelables depuis n’importe quel thread du client (hors `DllMain`).
-- Le callback client exige `Send + 'static` (pas besoin de `Sync` : il est exécuté exclusivement et séquentiellement sur le render thread, sous garde interne).
-- Si le client partage des données métier entre ses propres threads (ex. lecture du jeu) et le callback, il synchronise ses propres structures (`Arc`, `RwLock`, canaux, snapshots atomiques).
-- Toute panique dans le callback est interceptée par `render-bridge` (voir [`architecture/lifecycle-and-safety.md`](../architecture/lifecycle-and-safety.md)).
+- `install()` and `stop()` may be called from any client thread (outside `DllMain`).
+- The client callback requires `Send + 'static` (`Sync` is not needed: it executes exclusively and sequentially on the render thread under internal synchronization).
+- If the client shares domain data between its own threads (e.g. game state readers) and the callback, it synchronizes its own structures (`Arc`, `RwLock`, channels, atomic snapshots).
+- Any panic inside the callback is caught by `render-bridge` (see [`architecture/lifecycle-and-safety.md`](../architecture/lifecycle-and-safety.md)).

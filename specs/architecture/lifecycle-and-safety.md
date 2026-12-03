@@ -1,50 +1,50 @@
-# Cycle de vie, concurrence et sûreté DLL
+# Lifecycle, Concurrency & DLL Unload Safety
 
-`render-bridge` tourne dans un processus hôte (ex. JVM/Minecraft) depuis une DLL injectée que le client doit pouvoir **arrêter puis décharger (`FreeLibrary`)** sans provoquer de crash.
+`render-bridge` executes inside a host process (e.g. JVM/Minecraft) from an injected DLL that the client must be able to **stop and unload (`FreeLibrary`)** without crashing the host application.
 
 ---
 
-## Machine à états globale
+## Global State Machine
 
-L’état global est gouverné par un automate atomique (`AtomicU8`) :
+Global state is governed by an atomic state machine (`AtomicU8`):
 
 ```text
 Idle ──install()──► Active ──stop()──► Stopping ──(cleanup + drain)──► Idle
 ```
 
-- **`Idle`** : aucun hook actif, aucune ressource GPU allouée.
-- **`Active`** : hook de présentation posé, callback installé. L’initialisation lazy du contexte ImGui, du présentateur GL et du sous-classage `WndProc` a lieu sur le premier passage exploitable dans le hook (sur le render thread).
-- **`Stopping`** : les nouveaux passages dans le hook ne lancent plus le callback client ; le premier passage disponible sur le render thread détruit les ressources GPU/ImGui et signale la complétion.
+- **`Idle`**: no active hooks, no GPU resources allocated.
+- **`Active`**: presentation hook installed, callback registered. Lazy initialization of the ImGui context, OpenGL presenter, and `WndProc` subclassing occurs on the first usable frame inside the hook (on the render thread).
+- **`Stopping`**: new hook entries no longer run the client callback; the first available pass on the render thread destroys GPU/ImGui resources and signals completion.
 
-Transitions protégées par un mutex de contrôle (`CONTROL_LOCK`) pour sérialiser `install()` et `stop()` si appelés concurremment.
-
----
-
-## Libération des ressources OpenGL sur le bon thread
-
-**Contrainte critique :** un objet OpenGL (VAO, VBO, shaders, texture d’atlas de police) **ne peut pas** être détruit depuis le thread du client qui appelle `stop()` : le contexte OpenGL appartient au render thread du jeu.
-
-### Protocole d’arrêt (`stop()`)
-1. `stop()` passe l’état de `Active` → `Stopping`.
-2. **Restauration du hook `WndProc`** : l’ancien `WndProc` est restauré sur le `HWND` connu, puis on attend que le compteur atomique `WNDPROC_IN_FLIGHT` atteigne `0`.
-3. **Destruction GPU sur le render thread** :
-   - Si le présentateur OpenGL a été initialisé, `stop()` attend sur une `Condvar` (avec **timeout**, ex. `2s`) que le prochain appel à `wglSwapBuffers` voie l’état `Stopping`, exécute `presenter.destroy()` + drop du contexte ImGui dans le contexte OpenGL actif, puis signale la `Condvar`.
-   - Si le timeout expire (fenêtre minimisée ou application qui ne présente plus de frames), `stop()` journalise un avertissement, désactive quand même les hooks et retourne `Err(Error::ShutdownTimeout)` (ou libère l’état CPU sans appeler d’API GL sur le mauvais thread) afin de ne jamais bloquer indéfiniment.
-4. **Retrait du detour `wglSwapBuffers`** : `detour.disable()` puis attente que `PRESENT_IN_FLIGHT == 0`.
-5. **Drop du callback client** et retour à l’état `Idle`.
-
-> **Important :** le client ne doit appeler `FreeLibrary` qu’après le retour de `stop()`. Un court délai de grâce ou le drain complet des compteurs `*_IN_FLIGHT` garantit qu’aucun thread n’est en cours d’exécution dans le code de `render-bridge`.
+State transitions are serialized by a control mutex (`CONTROL_LOCK`) to protect against concurrent `install()` / `stop()` calls.
 
 ---
 
-## Protection FFI (`catch_unwind`)
+## Freeing OpenGL Resources on the Right Thread
 
-Les fonctions `wglSwapBuffers` (detour) et `WndProc` sont des frontières `extern "system"` appelées par Windows / le jeu. Un `panic!` Rust qui traverse une frontière FFI est un **Undefined Behavior** qui tue immédiatement le processus hôte.
+**Critical constraint:** OpenGL objects (VAOs, VBOs, shaders, font atlas texture) **cannot** be destroyed from the client thread calling `stop()` because the OpenGL context belongs to the host's render thread.
 
-Règles strictes :
-- Tout le corps Rust des deux hooks (`wglSwapBuffers` et `WndProc`) est encadré par `std::panic::catch_unwind(AssertUnwindSafe(...))`.
-- En cas de panique dans le callback client ou le rendu :
-  - le garde RAII OpenGL **restaure malgré tout l’état OpenGL** lors du déroulement de pile (`Drop`) ;
-  - la panique est journalisée via `log::error!` ;
-  - le hook poursuit en appelant la fonction d’origine (`wglSwapBuffers` / `CallWindowProcW`) pour ne pas figer ni casser le jeu.
-- Un compteur atomique RAII (`InFlightGuard`) décrémente toujours `*_IN_FLIGHT` dans son `Drop`, même en cas de panique.
+### Shutdown Protocol (`stop()`)
+1. `stop()` transitions state from `Active` → `Stopping`.
+2. **Restore `WndProc` hook**: the original `WndProc` is restored on the tracked `HWND`, then `stop()` waits until the atomic `WNDPROC_IN_FLIGHT` counter reaches `0`.
+3. **GPU destruction on the render thread**:
+   - If the OpenGL presenter was initialized, `stop()` waits on a `Condvar` (with a **timeout**, e.g. `2s`) for the next `wglSwapBuffers` call to observe `Stopping`, run `presenter.destroy()` + drop the ImGui context on the active GL context, and notify the `Condvar`.
+   - If the timeout expires (minimized window or host no longer presenting frames), `stop()` logs a warning, still disables the hooks, and returns `Err(Error::ShutdownTimeout)` (releasing CPU-side state without calling GL functions on the wrong thread) so shutdown never deadlocks.
+4. **Disable `wglSwapBuffers` detour**: `detour.disable()`, then wait until `PRESENT_IN_FLIGHT == 0`.
+5. **Drop client callback** and transition back to `Idle`.
+
+> **Important:** the client must only call `FreeLibrary` after `stop()` returns. Draining all `*_IN_FLIGHT` counters guarantees no thread remains executing inside `render-bridge` code.
+
+---
+
+## FFI Panic Safety (`catch_unwind`)
+
+Both `wglSwapBuffers` (detour) and `WndProc` are `extern "system"` FFI boundaries invoked by Windows / the host application. A Rust `panic!` unwinding across an FFI boundary is **Undefined Behavior** and immediately terminates the host process.
+
+Strict rules:
+- The entire Rust body of both hooks (`wglSwapBuffers` and `WndProc`) is wrapped in `std::panic::catch_unwind(AssertUnwindSafe(...))`.
+- If the client callback or renderer panics:
+  - the RAII OpenGL state guard **still restores the OpenGL state** during stack unwinding (`Drop`);
+  - the panic is logged via `log::error!`;
+  - the hook continues by invoking the original function (`wglSwapBuffers` / `CallWindowProcW`) so the host does not freeze or break.
+- An RAII atomic counter guard (`InFlightGuard`) always decrements `*_IN_FLIGHT` on `Drop`, even when unwinding.

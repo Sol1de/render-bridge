@@ -1,40 +1,40 @@
-# Dépendances & organisation Cargo
+# Dependencies & Cargo Layout
 
-## Dépendances retenues
+## Chosen Dependencies
 
-| Crate | Rôle | Justification |
+| Crate | Role | Rationale |
 | --- | --- | --- |
-| `dear-imgui-rs` | Contexte Dear ImGui, `Ui`, `DrawList`, `DrawData` | Bindings Rust modernes et maintenus autour de Dear ImGui. Ré-exporté pour exposer `&mut imgui::Ui` au client sans conflit de version. |
-| `dear-imgui-glow` | Backend de rendu OpenGL pour `dear-imgui-rs` | Même train de versions et mêmes types (`DrawData`) que `dear-imgui-rs` et le futur `dear-imgui-ash`. Évite l’incompatibilité de l’ancien `imgui-glow-renderer` (`imgui-rs`). |
-| `glow` | Chargement des pointeurs de fonctions OpenGL | Utilisé par `dear-imgui-glow` et par le garde RAII de sauvegarde/restauration d’état OpenGL. |
-| `detour` (`darfink/detour-rs`) | Inline hooking de fonctions natives | Activement maintenu (Rust stable, édition 2024), API typée sûre, support des detours chaînés (cohabitation avec d’autres overlays type Discord/OBS). |
-| `windows-sys` | Bindings FFI Win32 | Léger, rapide à compiler, features granulaires (`Win32_Foundation`, `Win32_Graphics_Gdi`, `Win32_Graphics_OpenGL`, `Win32_UI_WindowsAndMessaging`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_System_LibraryLoader`). |
-| `thiserror` | Définition propre du type `Error` public | Ergonomique, zéro surcharge runtime. |
-| `log` | Journalisation interne des erreurs/warnings | Façade standard : n’impose aucun logger au client qui intègre `render-bridge`. |
+| `dear-imgui-rs` | Dear ImGui context, `Ui`, `DrawList`, `DrawData` | Modern, actively maintained Rust bindings for Dear ImGui. Re-exported to expose `&mut imgui::Ui` to clients without version mismatches. |
+| `dear-imgui-glow` | OpenGL renderer backend for `dear-imgui-rs` | Same release train and `DrawData` types as `dear-imgui-rs` and future `dear-imgui-ash`. Avoids the incompatibility of legacy `imgui-glow-renderer` (`imgui-rs`). |
+| `glow` | OpenGL function pointer loader | Used by `dear-imgui-glow` and by the RAII OpenGL state save/restore guard. |
+| `detour` (`darfink/detour-rs`) | Native function inline hooking | Actively maintained (stable Rust, 2024 edition), type-safe API, supports chained detours (coexists cleanly with overlays such as Discord/OBS). |
+| `windows-sys` | Win32 FFI bindings | Lightweight, fast compile times, granular feature flags (`Win32_Foundation`, `Win32_Graphics_Gdi`, `Win32_Graphics_OpenGL`, `Win32_UI_WindowsAndMessaging`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_System_LibraryLoader`). |
+| `thiserror` | Public `Error` type definitions | Ergonomic, zero runtime overhead. |
+| `log` | Internal error/warning logging | Standard logging facade: does not force a logger implementation on the consuming client. |
 
-### Dépendance future (Vulkan — hors phase 1)
-- `dear-imgui-ash` + `ash` : ajoutés uniquement lors de l’implémentation du présentateur Vulkan (voir [`backends/vulkan-roadmap.md`](../backends/vulkan-roadmap.md)).
+### Future Dependency (Vulkan — Post Phase 1)
+- `dear-imgui-ash` + `ash`: added only when implementing the Vulkan presenter (see [`backends/vulkan-roadmap.md`](../backends/vulkan-roadmap.md)).
 
-### Dépendances explicitement exclues
-- **`mc-bridge`, JNI, GLFW, Minecraft** : interdits dans `render-bridge` (séparation stricte des responsabilités).
-- **`wgpu`** : crée son propre device/swapchain, inadapté au dessin dans un contexte GPU appartenant au jeu.
-- **`imgui` / `imgui-glow-renderer` (`imgui-rs`)** : incompatibles avec `dear-imgui-ash` ; écartés au profit de l’écosystème unifié `dear-imgui-rs`.
+### Explicitly Excluded Dependencies
+- **`mc-bridge`, JNI, GLFW, Minecraft**: strictly forbidden in `render-bridge` (clean separation of responsibilities).
+- **`wgpu`**: creates its own device/swapchain, unsuitable for drawing into a host-owned GPU context.
+- **`imgui` / `imgui-glow-renderer` (`imgui-rs`)**: incompatible with `dear-imgui-ash`; replaced by the unified `dear-imgui-rs` ecosystem.
 
 ---
 
-## Feature flags Cargo
+## Cargo Feature Flags
 
-Pour préparer la cohabitation OpenGL + Vulkan sans alourdir la compilation :
+To prepare OpenGL + Vulkan coexistence without bloating builds:
 
 ```toml
 [features]
 default = ["opengl"]
 opengl = ["dep:dear-imgui-glow", "dep:glow"]
-# Prévu pour la phase Vulkan :
+# Planned for the Vulkan phase:
 # vulkan = ["dep:dear-imgui-ash", "dep:ash"]
 ```
 
-## Cible de plateforme
+## Platform Target
 
-- La crate cible Windows x86_64 (`#[cfg(target_os = "windows")]`).
-- L’application de test OpenGL de validation (`REN-7`) vit dans `examples/` (avec ses propres `dev-dependencies` comme `glutin`/`winit` ou Win32 pur, afin de ne jamais polluer les dépendances normales de la crate).
+- The crate targets Windows x86_64 (`#[cfg(target_os = "windows")]`).
+- The OpenGL validation test application (`REN-7`) lives under `examples/` (with its own `dev-dependencies` such as `glutin`/`winit` or raw Win32 so regular crate dependencies stay clean).

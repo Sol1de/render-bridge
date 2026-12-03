@@ -1,22 +1,22 @@
-# Feuille de route — Présentateur Vulkan (`REN-9`)
+# Roadmap — Vulkan Presenter (`REN-9`)
 
-> **Statut :** différé / optionnel. À démarrer uniquement lorsqu’une session cible (ex. Minecraft 26.2+ / 26.4 en mode Vulkan) est disponible pour tester sur le terrain.
+> **Status:** deferred / optional. Only start once a real target session (e.g. Minecraft 26.2+ / 26.4 running Vulkan) is available for hands-on testing.
 
-## Stack envisagée
+## Planned Stack
 
-- `dear-imgui-rs` (déjà utilisé par le backend OpenGL — même `Context`, même `DrawData`, même callback client).
-- `dear-imgui-ash` (du même train de versions que `dear-imgui-rs`), configuré pour le **Vulkan 1.2 Dynamic Rendering** (`VK_KHR_dynamic_rendering` / core 1.3), aligné avec les prérequis annoncés par Minecraft Vulkan.
-- `ash` pour les appels Vulkan bas niveau.
+- `dear-imgui-rs` (already used by the OpenGL backend — same `Context`, same `DrawData`, same client callback).
+- `dear-imgui-ash` (same release train as `dear-imgui-rs`), configured for **Vulkan 1.2 Dynamic Rendering** (`VK_KHR_dynamic_rendering` / core 1.3), matching Minecraft's announced Vulkan requirements.
+- `ash` for low-level Vulkan bindings.
 
-## Contraintes spécifiques à anticiper avant implémentation
+## Specific Constraints to Address Before Implementation
 
-Contrairement à OpenGL où `wglSwapBuffers` + `wglGetCurrentContext()` suffisent pour dessiner à chaud dans un processus déjà démarré, Vulkan ne possède pas de contexte implicite par thread :
+Unlike OpenGL, where `wglSwapBuffers` + `wglGetCurrentContext()` are enough to draw into an already-running process, Vulkan has no implicit per-thread context:
 
-1. **Objets requis par `dear-imgui-ash`** : `VkInstance`, `VkPhysicalDevice`, `VkDevice`, la `VkQueue` graphique + son `queueFamilyIndex`, la `VkSwapchainKHR`, ses `VkImage` / `VkImageView` et son `VkFormat`.
-2. **Impact sur le hooking** : intercepter uniquement `vkQueuePresentKHR` après le démarrage du jeu ne fournit pas directement tous ces objets. Lors de `REN-9`, il faudra évaluer et trancher entre :
-   - chargement précoce / interception des créations (`vkCreateDevice`, `vkCreateSwapchainKHR`, `vkGetDeviceQueue`) ;
-   - ou mécanisme dédié compatible avec l’injection tardive selon la façon dont la session cible expose Vulkan.
-3. **Gestion du redimensionnement (`VK_ERROR_OUT_OF_DATE_KHR` / recréation swapchain)** : les `VkImageView` et pipelines dynamiques dépendant du format/extent devront être recréés lors d’un `vkCreateSwapchainKHR` ultérieur.
-4. **Synchronisation à l’arrêt (`stop()`)** : attendre l’inactivité GPU (`vkDeviceWaitIdle` ou fences dédiées) avant de libérer les buffers/pipelines `dear-imgui-ash` et de décharger la DLL.
+1. **Objects required by `dear-imgui-ash`**: `VkInstance`, `VkPhysicalDevice`, `VkDevice`, the graphics `VkQueue` + its `queueFamilyIndex`, `VkSwapchainKHR`, its `VkImage` / `VkImageView` handles, and its `VkFormat`.
+2. **Impact on hooking**: hooking only `vkQueuePresentKHR` after game startup does not directly yield all of these handles. When `REN-9` begins, evaluate and choose between:
+   - early loading / hooking creation entry points (`vkCreateDevice`, `vkCreateSwapchainKHR`, `vkGetDeviceQueue`);
+   - or a dedicated mechanism compatible with late injection depending on how the target session exposes Vulkan.
+3. **Resizing (`VK_ERROR_OUT_OF_DATE_KHR` / swapchain recreation)**: `VkImageView` handles and dynamic pipelines tied to extent/format must be recreated on subsequent `vkCreateSwapchainKHR` calls.
+4. **Shutdown synchronization (`stop()`)**: wait for GPU idle (`vkDeviceWaitIdle` or dedicated fences) before freeing `dear-imgui-ash` buffers/pipelines and unloading the DLL.
 
-Ces détails seront affinés directement dans ce document lorsque `REN-9` sera activé.
+These details will be refined in this document once `REN-9` is activated.

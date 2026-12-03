@@ -1,29 +1,29 @@
-# Spécifications techniques — `render-bridge`
+# Technical Specifications — `render-bridge`
 
-`render-bridge` est une crate Rust Windows qui affiche un menu interactif et des visuels 2D (lignes, rectangles, texte) dans les frames d’une application qui présente déjà via une API graphique (OpenGL aujourd’hui, Vulkan à terme).  
-Conçue pour être appelée depuis une DLL déjà chargée dans le processus cible (premier cas d’usage : un client Minecraft qui relie séparément `mc-bridge` et `render-bridge`), elle intercepte la présentation, dessine via Dear ImGui, restaure l’état graphique de l’hôte, puis se retire proprement.
+`render-bridge` is a Windows Rust crate that renders an interactive menu and 2D visuals (lines, rectangles, text) inside the frames of a host application already presenting through a graphics API (OpenGL today, Vulkan later).  
+Designed to be called from a DLL already loaded in the target process (first use case: a Minecraft client that separately wires `mc-bridge` and `render-bridge`), it intercepts frame presentation, draws via Dear ImGui, restores the host graphics state, and cleanly tears itself down on stop.
 
-## Principes directeurs
+## Guiding Principles
 
-1. **Zéro couplage métier / jeu** : `render-bridge` ne dépend **d’aucune manière** de `mc-bridge`, de Minecraft, de JNI ou de GLFW. Elle doit fonctionner dans n’importe quelle application Windows présentant des frames OpenGL (et à terme Vulkan).
-2. **API agnostique du backend graphique** : aucun type OpenGL ou Vulkan n’apparaît dans l’API publique. Le passage d’OpenGL à Vulkan ne casse pas le callback du client.
-3. **Un seul pipeline de dessin (Dear ImGui)** : `dear-imgui-rs` produit à la fois les widgets du menu et les primitives 2D (lignes, rectangles, texte) dans la même frame.
-4. **Sûreté d’injection et de déchargement DLL** : installation explicite (jamais dans `DllMain`), isolation contre les `panic!` aux frontières FFI, restauration stricte de l’état graphique et démontage synchronisé de tous les hooks avant déchargement.
+1. **Zero game / business coupling**: `render-bridge` must **never** depend on `mc-bridge`, Minecraft, JNI, or GLFW. It must work in any Windows application presenting OpenGL (and eventually Vulkan) frames.
+2. **Graphics-API-agnostic public API**: no OpenGL or Vulkan types appear in the public API. Moving from OpenGL to Vulkan does not break the client callback.
+3. **Single drawing pipeline (Dear ImGui)**: `dear-imgui-rs` produces both menu widgets and 2D primitives (lines, rectangles, text) within the same frame.
+4. **DLL injection and unload safety**: explicit installation (never inside `DllMain`), panic isolation across FFI boundaries, strict graphics state restoration, and synchronized teardown of all hooks before DLL unload.
 
-## Sommaire
+## Table of Contents
 
-### API publique
-- [`api/public-api.md`](./api/public-api.md) — Cycle de vie (`install` / `stop`), `FrameContext` (viewport, `delta_time`, événements touches), types d’erreur et contraintes de concurrence.
-- [`api/canvas-and-menu.md`](./api/canvas-and-menu.md) — Primitives du canevas (coordonnées, couleurs, ligne, rectangle, texte, z-order) et ouverture du menu via `&mut Ui`.
+### Public API
+- [`api/public-api.md`](./api/public-api.md) — Lifecycle (`install` / `stop`), `FrameContext` (viewport, `delta_time`, key events), error types, and concurrency contract.
+- [`api/canvas-and-menu.md`](./api/canvas-and-menu.md) — Canvas primitives (coordinates, colors, line, rectangle, text, z-order) and direct menu exposure via `&mut Ui`.
 
-### Architecture & sûreté
-- [`architecture/dependencies.md`](./architecture/dependencies.md) — Choix justifiés des dépendances (`dear-imgui-rs`, `dear-imgui-glow`, `detour`, `windows-sys`, `glow`, futur `dear-imgui-ash`) et feature flags Cargo.
-- [`architecture/multi-backend.md`](./architecture/multi-backend.md) — Abstraction interne `Presenter` et séparation entre backends OpenGL et Vulkan.
-- [`architecture/lifecycle-and-safety.md`](./architecture/lifecycle-and-safety.md) — Machine à états, destruction des ressources GPU sur le render thread, drain avant `FreeLibrary` et protection `catch_unwind`.
+### Architecture & Safety
+- [`architecture/dependencies.md`](./architecture/dependencies.md) — Justified dependency choices (`dear-imgui-rs`, `dear-imgui-glow`, `detour`, `windows-sys`, `glow`, future `dear-imgui-ash`) and Cargo feature flags.
+- [`architecture/multi-backend.md`](./architecture/multi-backend.md) — Internal `Presenter` abstraction and separation between OpenGL and Vulkan backends.
+- [`architecture/lifecycle-and-safety.md`](./architecture/lifecycle-and-safety.md) — State machine, GPU resource cleanup on the render thread, hook drain before `FreeLibrary`, and `catch_unwind` FFI safety.
 
-### Backends graphiques
-- [`backends/opengl-windows.md`](./backends/opengl-windows.md) — Hook `opengl32.dll!wglSwapBuffers`, redimensionnement/DPI, changement de contexte et garde RAII de restauration d’état OpenGL Core Profile.
-- [`backends/vulkan-roadmap.md`](./backends/vulkan-roadmap.md) — Contraintes et pistes pour le futur présentateur Vulkan (`dear-imgui-ash`, dynamic rendering, injection).
+### Graphics Backends
+- [`backends/opengl-windows.md`](./backends/opengl-windows.md) — `opengl32.dll!wglSwapBuffers` hook, resizing/DPI, context switches, and RAII OpenGL Core Profile state guard.
+- [`backends/vulkan-roadmap.md`](./backends/vulkan-roadmap.md) — Architecture notes and constraints for the future Vulkan presenter (`dear-imgui-ash`, dynamic rendering, hooking).
 
-### Fenêtre & entrées
-- [`input/window-and-input.md`](./input/window-and-input.md) — Sous-classage `WndProc` unique, routage ImGui, blocage `WM_INPUT`/souris/clavier, remontée des touches au client, gestion du curseur et retrait propre.
+### Window & Input
+- [`input/window-and-input.md`](./input/window-and-input.md) — Single `WndProc` subclassing, ImGui routing, `WM_INPUT`/mouse/keyboard blocking, key event forwarding to the client, cursor handling, and clean removal.
