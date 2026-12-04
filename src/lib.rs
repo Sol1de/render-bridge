@@ -58,39 +58,6 @@ pub fn is_installed() -> bool {
     state::is_installed()
 }
 
-// shortcut: temporary harness until REN-7 updates opengl_test to use install()/stop(), remove in REN-7
-#[cfg(feature = "test-harness")]
-#[doc(hidden)]
-pub mod test_harness {
-    use crate::FrameContext;
-    use crate::backend::FrameSession;
-    use crate::backend::opengl::OpenGlPresenter;
-
-    /// Temporary OpenGL host harness for validating `render-bridge` rendering before `wglSwapBuffers` hooking.
-    pub struct TestHost {
-        session: FrameSession<OpenGlPresenter>,
-    }
-
-    impl TestHost {
-        pub fn new() -> Result<Self, String> {
-            Ok(Self {
-                session: FrameSession::new(OpenGlPresenter::new)?,
-            })
-        }
-
-        pub fn render_frame<F>(&mut self, viewport: [f32; 2], build: F) -> Result<bool, String>
-        where
-            F: FnOnce(&mut FrameContext<'_>),
-        {
-            self.session.render_frame(viewport, &[], build)
-        }
-
-        pub fn destroy(&mut self) {
-            self.session.destroy();
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) static IMGUI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

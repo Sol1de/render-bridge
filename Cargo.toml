@@ -7,11 +7,11 @@ rust-version = "1.95"
 [features]
 default = ["opengl"]
 opengl = ["dep:dear-imgui-glow", "dep:glow"]
-test-harness = ["opengl"]
 
+# DLL injected into an OpenGL host (`opengl_test` by default) by `injector`.
 [[example]]
-name = "opengl_test"
-required-features = ["test-harness"]
+name = "inject_payload"
+crate-type = ["cdylib"]
 
 [dependencies]
 dear-imgui-rs = "0.23"
@@ -27,4 +27,14 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_LibraryLoader",
+] }
+
+[dev-dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
 ] }

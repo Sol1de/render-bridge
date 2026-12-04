@@ -1,7 +1,10 @@
+//! Minimal OpenGL host for REN-7: a plain Win32 + WGL 3.2 core app that knows nothing about
+//! `render-bridge`. It clears and presents frames (`SwapBuffers`, like GLFW/LWJGL) until its
+//! window is closed. `injector` launches it by default and injects `inject_payload.dll` into it.
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use render_bridge::test_harness::TestHost;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
 use windows_sys::Win32::Graphics::OpenGL::{
@@ -9,7 +12,9 @@ use windows_sys::Win32::Graphics::OpenGL::{
     PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, SwapBuffers, wglCreateContext,
     wglDeleteContext, wglGetProcAddress, wglMakeCurrent,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleA, GetModuleHandleW, GetProcAddress,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_OWNDC, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
@@ -19,7 +24,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 static SHOULD_CLOSE: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_CLOSE => {
             SHOULD_CLOSE.store(true, Ordering::Release);
@@ -35,17 +45,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 type WglCreateContextAttribsArb =
     unsafe extern "system" fn(*mut c_void, *mut c_void, *const i32) -> *mut c_void;
+type WglSwapIntervalExt = unsafe extern "system" fn(i32) -> i32;
 type GlViewportFn = unsafe extern "system" fn(i32, i32, i32, i32);
 type GlClearColorFn = unsafe extern "system" fn(f32, f32, f32, f32);
 type GlClearFn = unsafe extern "system" fn(u32);
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+// Same clear color as Dear ImGui's examples; `inject_payload` checks it after stop().
+const CLEAR_COLOR: [f32; 3] = [0.45, 0.55, 0.60];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name: Vec<u16> = "RenderBridgeOpenGlTest\0".encode_utf16().collect();
-        let title: Vec<u16> = "render-bridge OpenGL Test\0".encode_utf16().collect();
+        let title: Vec<u16> = "render-bridge OpenGL test host\0".encode_utf16().collect();
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -67,8 +80,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
+            1280,
             800,
-            600,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinstance,
@@ -104,6 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("wglCreateContext/wglMakeCurrent failed".into());
         }
 
+        // OpenGL 3.2 core profile, like Minecraft 1.17+; falls back to the legacy context.
         let hglrc = if let Some(create_attribs) =
             wglGetProcAddress(c"wglCreateContextAttribsARB".as_ptr().cast())
             && (create_attribs as usize) > 3
@@ -126,27 +140,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             temp_rc
         };
+        if hglrc == temp_rc {
+            eprintln!("opengl_test: OpenGL 3.2 core context unavailable, using legacy context");
+        }
+
+        // Vsync keeps the host from spinning a core; optional extension.
+        if let Some(swap_interval) = wglGetProcAddress(c"wglSwapIntervalEXT".as_ptr().cast())
+            && (swap_interval as usize) > 3
+            && (swap_interval as usize) != usize::MAX
+        {
+            let swap_interval: WglSwapIntervalExt = std::mem::transmute(swap_interval);
+            swap_interval(1);
+        }
 
         let opengl32 = GetModuleHandleA(c"opengl32.dll".as_ptr().cast());
         let gl_viewport: GlViewportFn = std::mem::transmute(
-            GetProcAddress(opengl32, c"glViewport".as_ptr().cast()).unwrap(),
+            GetProcAddress(opengl32, c"glViewport".as_ptr().cast()).ok_or("glViewport missing")?,
         );
         let gl_clear_color: GlClearColorFn = std::mem::transmute(
-            GetProcAddress(opengl32, c"glClearColor".as_ptr().cast()).unwrap(),
+            GetProcAddress(opengl32, c"glClearColor".as_ptr().cast())
+                .ok_or("glClearColor missing")?,
         );
-        let gl_clear: GlClearFn =
-            std::mem::transmute(GetProcAddress(opengl32, c"glClear".as_ptr().cast()).unwrap());
-
-        let mut host = TestHost::new()?;
-        let items = [
-            "OpenGL 3.2+ Core Profile",
-            "Dear ImGui List Item 1",
-            "Dear ImGui List Item 2",
-            "Dear ImGui List Item 3",
-            "RAII GlStateGuard Active",
-        ];
-        let mut selected = 0usize;
-        let mut frame_count: u64 = 0;
+        let gl_clear: GlClearFn = std::mem::transmute(
+            GetProcAddress(opengl32, c"glClear".as_ptr().cast()).ok_or("glClear missing")?,
+        );
 
         let mut msg: MSG = std::mem::zeroed();
         while !SHOULD_CLOSE.load(Ordering::Acquire) {
@@ -166,37 +183,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             GetClientRect(hwnd, &mut rect);
             let width = rect.right - rect.left;
             let height = rect.bottom - rect.top;
-
             if width > 0 && height > 0 {
+                let [r, g, b] = CLEAR_COLOR;
                 gl_viewport(0, 0, width, height);
-                gl_clear_color(0.12, 0.14, 0.18, 1.0);
+                gl_clear_color(r, g, b, 1.0);
                 gl_clear(GL_COLOR_BUFFER_BIT);
-
-                let viewport = [width as f32, height as f32];
-                host.render_frame(viewport, |ctx| {
-                    let dt = ctx.delta_time();
-                    let [vw, vh] = ctx.viewport();
-                    ctx.menu(|ui| {
-                        ui.window("render-bridge ImGui Test").build(|| {
-                            ui.text(format!("Viewport: {vw:.0}x{vh:.0} | dt: {dt:.4}s | frame: {frame_count}"));
-                            ui.separator();
-                            for (idx, item) in items.iter().enumerate() {
-                                if ui.selectable_config(item).selected(selected == idx).build() {
-                                    selected = idx;
-                                }
-                            }
-                        });
-                    });
-                })?;
-
                 SwapBuffers(hdc);
-                frame_count += 1;
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(16));
             }
         }
 
-        host.destroy();
         wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
         wglDeleteContext(hglrc);
         ReleaseDC(hwnd, hdc);
