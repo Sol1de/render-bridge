@@ -1,5 +1,4 @@
 #[cfg(feature = "opengl")]
-#[allow(dead_code)]
 pub(crate) mod opengl;
 
 use std::time::Instant;
@@ -124,15 +123,25 @@ pub(crate) fn compute_delta_time(last_frame: &mut Option<Instant>, now: Instant)
     dt.clamp(MIN_DELTA_TIME, MAX_DELTA_TIME)
 }
 
-pub(crate) fn select() -> Result<(), crate::Error> {
+pub(crate) fn install() -> Result<(), crate::Error> {
     #[cfg(feature = "opengl")]
     {
-        // shortcut: skips opengl32.dll detection until REN-4 installs the wglSwapBuffers hook
-        Ok(())
+        opengl::hook::install()
     }
     #[cfg(not(feature = "opengl"))]
     {
         Err(crate::Error::UnsupportedBackend)
+    }
+}
+
+pub(crate) fn stop() -> Result<(), crate::Error> {
+    #[cfg(feature = "opengl")]
+    {
+        opengl::hook::stop()
+    }
+    #[cfg(not(feature = "opengl"))]
+    {
+        Ok(())
     }
 }
 

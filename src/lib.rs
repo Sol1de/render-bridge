@@ -40,6 +40,7 @@ where
 /// Requests shutdown, frees GPU resources on the graphics thread,
 /// removes all hooks (presentation + WndProc), and waits for in-flight
 /// calls to finish so the DLL can safely be unloaded.
+/// Must not be called from inside the render callback.
 pub fn stop() -> Result<(), Error> {
     state::stop()
 }
@@ -49,7 +50,7 @@ pub fn is_installed() -> bool {
     state::is_installed()
 }
 
-// shortcut: temporary harness until REN-4 hooks wglSwapBuffers, remove in REN-4/REN-7
+// shortcut: temporary harness until REN-7 updates opengl_test to use install()/stop(), remove in REN-7
 #[cfg(feature = "test-harness")]
 #[doc(hidden)]
 pub mod test_harness {
@@ -91,6 +92,7 @@ mod tests {
 
     #[test]
     fn lifecycle_transitions_and_idempotency() {
+        let _lock = IMGUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         stop().expect("idle stop should be a no-op");
         assert!(!is_installed());
 

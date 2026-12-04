@@ -1,4 +1,5 @@
 pub(crate) mod gl_state;
+pub(crate) mod hook;
 
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -123,7 +124,7 @@ fn load_gl_context() -> Result<Rc<glow::Context>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::backend::FrameSession;
     use glow::HasContext;
@@ -144,14 +145,14 @@ mod tests {
     type WglCreateContextAttribsArb =
         unsafe extern "system" fn(HDC, *mut c_void, *const i32) -> *mut c_void;
 
-    struct TestGlContext {
-        hwnd: HWND,
-        hdc: HDC,
-        hglrc: *mut c_void,
+    pub(super) struct TestGlContext {
+        pub(super) hwnd: HWND,
+        pub(super) hdc: HDC,
+        pub(super) hglrc: *mut c_void,
     }
 
     impl TestGlContext {
-        fn new(width: i32, height: i32) -> Self {
+        pub(super) fn new(width: i32, height: i32) -> Self {
             unsafe {
                 let hinstance = GetModuleHandleW(std::ptr::null());
                 let class_name: Vec<u16> = "RenderBridgeTestGlWnd\0".encode_utf16().collect();
@@ -199,11 +200,19 @@ mod tests {
                 assert!(pf != 0, "ChoosePixelFormat failed");
                 assert!(SetPixelFormat(hdc, pf, &pfd) != 0, "SetPixelFormat failed");
 
+                let hglrc = Self::create_gl_context(hdc);
+
+                Self { hwnd, hdc, hglrc }
+            }
+        }
+
+        unsafe fn create_gl_context(hdc: HDC) -> *mut c_void {
+            unsafe {
                 let temp_rc = wglCreateContext(hdc);
                 assert!(!temp_rc.is_null(), "wglCreateContext failed");
                 assert!(wglMakeCurrent(hdc, temp_rc) != 0, "wglMakeCurrent failed");
 
-                let hglrc = if let Some(create_attribs) =
+                if let Some(create_attribs) =
                     wglGetProcAddress(c"wglCreateContextAttribsARB".as_ptr().cast())
                     && (create_attribs as usize) > 3
                     && (create_attribs as usize) != usize::MAX
@@ -227,19 +236,23 @@ mod tests {
                     if !core_rc.is_null() {
                         assert!(wglMakeCurrent(hdc, core_rc) != 0);
                         wglDeleteContext(temp_rc);
-                        core_rc
-                    } else {
-                        temp_rc
+                        return core_rc;
                     }
-                } else {
-                    temp_rc
-                };
+                }
 
-                Self { hwnd, hdc, hglrc }
+                temp_rc
             }
         }
 
-        fn resize(&self, width: i32, height: i32) {
+        pub(super) fn recreate_context(&mut self) {
+            unsafe {
+                assert!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()) != 0);
+                assert!(wglDeleteContext(self.hglrc) != 0);
+                self.hglrc = Self::create_gl_context(self.hdc);
+            }
+        }
+
+        pub(super) fn resize(&self, width: i32, height: i32) {
             unsafe {
                 assert!(
                     SetWindowPos(
@@ -255,7 +268,7 @@ mod tests {
             }
         }
 
-        fn client_size(&self) -> [f32; 2] {
+        pub(super) fn client_size(&self) -> [f32; 2] {
             let mut rect = RECT::default();
             unsafe {
                 assert!(GetClientRect(self.hwnd, &mut rect) != 0);
@@ -275,13 +288,13 @@ mod tests {
         }
     }
 
-    fn snapshot_gl(gl: &glow::Context, caps: GlCapabilities) -> gl_state::GlState {
+    pub(super) fn snapshot_gl(gl: &glow::Context, caps: GlCapabilities) -> gl_state::GlState {
         let state = gl_state::GlState::capture(gl, caps);
         assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
         state
     }
 
-    fn clear_default_framebuffer(gl: &glow::Context, width: i32, height: i32) {
+    pub(super) fn clear_default_framebuffer(gl: &glow::Context, width: i32, height: i32) {
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, width, height);
@@ -316,7 +329,7 @@ mod tests {
         pixels
     }
 
-    fn has_non_background_pixels(
+    pub(super) fn has_non_background_pixels(
         gl: &glow::Context,
         x: i32,
         y: i32,
@@ -331,7 +344,7 @@ mod tests {
             .any(|px| px[0] > 40 || px[1] > 40 || px[2] > 40)
     }
 
-    fn read_screen_pixel(gl: &glow::Context, fb_height: i32, x: i32, y: i32) -> [u8; 4] {
+    pub(super) fn read_screen_pixel(gl: &glow::Context, fb_height: i32, x: i32, y: i32) -> [u8; 4] {
         read_pixels_rgba(gl, x, fb_height - 1 - y, 1, 1)
             .try_into()
             .unwrap()

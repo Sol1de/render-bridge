@@ -1,9 +1,9 @@
-use render_bridge::{Color, FrameContext, KeyCode, install, is_installed, stop};
+use render_bridge::{Color, Error, FrameContext, KeyCode, install, is_installed, stop};
 
-fn main() -> Result<(), render_bridge::Error> {
+fn main() -> Result<(), Error> {
     let mut menu_open = true;
 
-    install(move |ctx: &mut FrameContext<'_>| {
+    match install(move |ctx: &mut FrameContext<'_>| {
         for event in ctx.key_events() {
             if event.key == KeyCode::INSERT && event.pressed && !event.repeat {
                 menu_open = !menu_open;
@@ -29,7 +29,14 @@ fn main() -> Result<(), render_bridge::Error> {
                 });
             });
         }
-    })?;
+    }) {
+        Ok(()) => {}
+        Err(Error::UnsupportedBackend) => {
+            println!("install skipped: opengl32.dll is not loaded in this standalone process");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    }
 
     assert!(is_installed());
     println!("installed = {}", is_installed());

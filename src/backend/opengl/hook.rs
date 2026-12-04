@@ -1,0 +1,2645 @@
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::panic::AssertUnwindSafe;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use detour::{Threads, Transaction, TypedDetour};
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Graphics::Gdi::{HDC, WindowFromDC};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows_sys::core::BOOL;
+
+use super::OpenGlPresenter;
+use crate::backend::FrameSession;
+use crate::{Error, state};
+
+type WglSwapBuffersFn = unsafe extern "system" fn(HDC) -> BOOL;
+type WglGetCurrentContextFn = unsafe extern "system" fn() -> *mut c_void;
+type WglGetCurrentDcFn = unsafe extern "system" fn() -> HDC;
+type WglDeleteContextFn = unsafe extern "system" fn(*mut c_void) -> BOOL;
+
+struct WglSymbols {
+    swap_buffers: WglSwapBuffersFn,
+    get_current_context: WglGetCurrentContextFn,
+    get_current_dc: WglGetCurrentDcFn,
+    delete_context: WglDeleteContextFn,
+}
+
+struct HookEntry {
+    swap_target: usize,
+    delete_target: usize,
+    swap_detour: TypedDetour<WglSwapBuffersFn>,
+    delete_detour: TypedDetour<WglDeleteContextFn>,
+}
+
+static ACTIVE_HOOK: Mutex<Option<HookEntry>> = Mutex::new(None);
+static ORIGINAL_SWAP_BUFFERS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIGINAL_DELETE_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static WGL_GET_CURRENT_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static WGL_GET_CURRENT_DC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static TRACKED_HGLRC: AtomicUsize = AtomicUsize::new(0);
+// Bumped only when the live tracked HGLRC is deleted (before releasing ImGui's lease) to detect handle reuse.
+static CONTEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
+// Bumped on every successful wglDeleteContext so FailedInit::ContextError retries if a failed handle is recycled.
+static DELETE_EPOCH: AtomicU64 = AtomicU64::new(0);
+// Bumped only after releasing ImGui's lease to wake threads cached in FAILED_INIT without invalidating live sessions.
+static RETRY_EPOCH: AtomicU64 = AtomicU64::new(0);
+static HOOK_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static NEXT_INIT_ID: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static FORCE_INIT_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static ON_PRESENTER_INIT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+struct RenderState {
+    #[cfg(test)]
+    init_id: u64,
+    generation: u64,
+    ctx_epoch: u64,
+    hglrc: usize,
+    session: FrameSession<OpenGlPresenter>,
+}
+
+struct TlsSlot(RefCell<Option<Box<RenderState>>>);
+
+impl Drop for TlsSlot {
+    fn drop(&mut self) {
+        let state = self.0.get_mut().take();
+        let had_session = if let Some(rs) = &state {
+            clear_tracked_hglrc(rs.hglrc);
+            true
+        } else {
+            false
+        };
+        // Never allow a panic during thread-exit TLS teardown to abort the host process.
+        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(state))) {
+            std::mem::forget(payload);
+        }
+        if had_session {
+            // Notify waiting threads only after drop(state) releases dear-imgui-rs's thread lease.
+            RETRY_EPOCH.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FailedInit {
+    LeaseConflict {
+        generation: u64,
+        retry_epoch: u64,
+        hglrc: usize,
+    },
+    ContextError {
+        generation: u64,
+        delete_epoch: u64,
+        hglrc: usize,
+    },
+}
+
+impl FailedInit {
+    fn hglrc(self) -> usize {
+        match self {
+            Self::LeaseConflict { hglrc, .. } | Self::ContextError { hglrc, .. } => hglrc,
+        }
+    }
+}
+
+thread_local! {
+    // Copy-only cache of the last failed init so a failed first frame never touches
+    // RENDER_STATE before dear-imgui-rs registers its own TLS.
+    static FAILED_INIT: Cell<Option<FailedInit>> = const { Cell::new(None) };
+    // Set only after FrameSession::new succeeds so dear-imgui-rs's FontAtlasStates TLS registers
+    // first and outlives RENDER_STATE during LIFO thread-exit teardown.
+    static RENDER_STATE_INIT: Cell<bool> = const { Cell::new(false) };
+    static RENDER_STATE: TlsSlot = const { TlsSlot(RefCell::new(None)) };
+}
+
+struct InFlightGuard(&'static AtomicUsize);
+
+impl InFlightGuard {
+    fn enter(counter: &'static AtomicUsize) -> Self {
+        // SeqCst pairs with clear_hook_entry's SeqCst trampoline nulling + drain (Dekker protocol).
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn build_hook_entry(symbols: &WglSymbols) -> Result<HookEntry, Error> {
+    let swap_detour = unsafe {
+        TypedDetour::<WglSwapBuffersFn>::new(
+            symbols.swap_buffers,
+            wgl_swap_buffers_detour as WglSwapBuffersFn,
+        )
+    }
+    .map_err(|e| Error::HookInstallFailed(e.to_string()))?;
+    let delete_detour = unsafe {
+        TypedDetour::<WglDeleteContextFn>::new(
+            symbols.delete_context,
+            wgl_delete_context_detour as WglDeleteContextFn,
+        )
+    }
+    .map_err(|e| Error::HookInstallFailed(e.to_string()))?;
+
+    let swap_trampoline = unsafe { swap_detour.trampoline() } as usize as *mut c_void;
+    let delete_trampoline = unsafe { delete_detour.trampoline() } as usize as *mut c_void;
+    ORIGINAL_SWAP_BUFFERS.store(swap_trampoline, Ordering::Release);
+    ORIGINAL_DELETE_CONTEXT.store(delete_trampoline, Ordering::Release);
+    Ok(HookEntry {
+        swap_target: symbols.swap_buffers as usize,
+        delete_target: symbols.delete_context as usize,
+        swap_detour,
+        delete_detour,
+    })
+}
+
+fn drain_hooks_in_flight() {
+    let mut spins = 0u32;
+    while HOOK_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        if spins < 64 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn clear_hook_entry(slot: &mut Option<HookEntry>) {
+    // SeqCst prevents StoreLoad reordering with drain_hooks_in_flight() so no late caller reads a freed stub.
+    ORIGINAL_SWAP_BUFFERS.store(std::ptr::null_mut(), Ordering::SeqCst);
+    ORIGINAL_DELETE_CONTEXT.store(std::ptr::null_mut(), Ordering::SeqCst);
+    drain_hooks_in_flight();
+    *slot = None;
+}
+
+fn install_hook_entry(slot: &mut Option<HookEntry>, symbols: &WglSymbols) -> Result<(), Error> {
+    let swap_target = symbols.swap_buffers as usize;
+    let delete_target = symbols.delete_context as usize;
+
+    let reused = slot
+        .as_ref()
+        .is_some_and(|entry| entry.swap_target == swap_target && entry.delete_target == delete_target);
+    if !reused {
+        clear_hook_entry(slot);
+        *slot = Some(build_hook_entry(symbols)?);
+    }
+
+    WGL_GET_CURRENT_CONTEXT.store(
+        symbols.get_current_context as usize as *mut c_void,
+        Ordering::Release,
+    );
+    WGL_GET_CURRENT_DC.store(
+        symbols.get_current_dc as usize as *mut c_void,
+        Ordering::Release,
+    );
+
+    let commit = |entry: &HookEntry| {
+        let mut tx = Transaction::new();
+        tx.enable(&entry.swap_detour).enable(&entry.delete_detour);
+        unsafe { tx.commit(Threads::All) }
+    };
+
+    let result = commit(slot.as_ref().expect("hook entry initialized"));
+    if matches!(result, Err(detour::Error::TargetModified)) && reused {
+        // Another overlay patched the target while stopped: drop the stale snapshot and rebuild once.
+        clear_hook_entry(slot);
+        *slot = Some(build_hook_entry(symbols)?);
+        commit(slot.as_ref().expect("hook entry rebuilt"))
+            .map_err(|err| Error::HookInstallFailed(err.to_string()))?;
+    } else if let Err(err) = result {
+        return Err(Error::HookInstallFailed(err.to_string()));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn install() -> Result<(), Error> {
+    let symbols = resolve_wgl_symbols()?;
+    let mut slot = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    ACTIVE_HOOK.clear_poison();
+    install_hook_entry(&mut slot, &symbols)
+}
+
+pub(crate) fn stop() -> Result<(), Error> {
+    let slot = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    ACTIVE_HOOK.clear_poison();
+
+    if let Some(entry) = slot.as_ref() {
+        let mut tx = Transaction::new();
+        tx.disable(&entry.swap_detour).disable(&entry.delete_detour);
+        if let Err(err) = unsafe { tx.commit(Threads::All) } {
+            cleanup_current_thread_session();
+            return Err(Error::HookRemoveFailed(err.to_string()));
+        }
+
+        drain_hooks_in_flight();
+
+        // shortcut: cross-thread render-thread Condvar teardown with timeout deferred to REN-5
+        // Keep the disabled TypedDetours alive so late callers entering the detour prolog never hit a freed trampoline.
+        cleanup_current_thread_session();
+    }
+
+    Ok(())
+}
+
+fn resolve_wgl_symbols() -> Result<WglSymbols, Error> {
+    let opengl32 = unsafe { GetModuleHandleA(c"opengl32.dll".as_ptr().cast()) };
+    if opengl32.is_null() {
+        return Err(Error::UnsupportedBackend);
+    }
+
+    let swap_sym = unsafe { GetProcAddress(opengl32, c"wglSwapBuffers".as_ptr().cast()) }
+        .ok_or(Error::UnsupportedBackend)?;
+    let ctx_sym = unsafe { GetProcAddress(opengl32, c"wglGetCurrentContext".as_ptr().cast()) }
+        .ok_or(Error::UnsupportedBackend)?;
+    let dc_sym = unsafe { GetProcAddress(opengl32, c"wglGetCurrentDC".as_ptr().cast()) }
+        .ok_or(Error::UnsupportedBackend)?;
+    let delete_sym = unsafe { GetProcAddress(opengl32, c"wglDeleteContext".as_ptr().cast()) }
+        .ok_or(Error::UnsupportedBackend)?;
+
+    let swap_buffers: WglSwapBuffersFn = unsafe { std::mem::transmute(swap_sym) };
+    let get_current_context: WglGetCurrentContextFn = unsafe { std::mem::transmute(ctx_sym) };
+    let get_current_dc: WglGetCurrentDcFn = unsafe { std::mem::transmute(dc_sym) };
+    let delete_context: WglDeleteContextFn = unsafe { std::mem::transmute(delete_sym) };
+    Ok(WglSymbols {
+        swap_buffers,
+        get_current_context,
+        get_current_dc,
+        delete_context,
+    })
+}
+
+fn current_hglrc() -> usize {
+    let ptr = WGL_GET_CURRENT_CONTEXT.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    let get_current_context: WglGetCurrentContextFn = unsafe { std::mem::transmute(ptr) };
+    unsafe { get_current_context() as usize }
+}
+
+fn current_hdc() -> HDC {
+    let ptr = WGL_GET_CURRENT_DC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let get_current_dc: WglGetCurrentDcFn = unsafe { std::mem::transmute(ptr) };
+    unsafe { get_current_dc() }
+}
+
+fn client_viewport(hwnd: HWND) -> Option<[f32; 2]> {
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some([width as f32, height as f32])
+}
+
+fn clear_tracked_hglrc(hglrc: usize) {
+    let _ = TRACKED_HGLRC.compare_exchange(hglrc, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn cleanup_current_thread_session() {
+    let ctx_epoch = CONTEXT_EPOCH.load(Ordering::Acquire);
+    let generation = state::session_generation();
+    let _ = FAILED_INIT.try_with(|f| f.set(None));
+    if !RENDER_STATE_INIT.try_with(Cell::get).unwrap_or(false) {
+        return;
+    }
+    let hglrc = current_hglrc();
+    let _ = RENDER_STATE.try_with(|cell| {
+        if let Ok(mut slot) = cell.0.try_borrow_mut()
+            && let Some(mut rs) = slot.take()
+        {
+            clear_tracked_hglrc(rs.hglrc);
+            if hglrc != 0
+                && rs.hglrc == hglrc
+                && rs.ctx_epoch == ctx_epoch
+                && rs.generation == generation
+            {
+                rs.session.destroy();
+            }
+        }
+    });
+}
+
+fn resolve_active_frame(hdc: HDC) -> Option<(usize, [f32; 2])> {
+    let hglrc = current_hglrc();
+    if hglrc == 0 {
+        return None;
+    }
+
+    let hwnd = unsafe { WindowFromDC(hdc) } as usize;
+    if hwnd == 0 {
+        return None;
+    }
+
+    let current_dc = current_hdc();
+    if current_dc.is_null()
+        || (current_dc != hdc && unsafe { WindowFromDC(current_dc) } as usize != hwnd)
+    {
+        return None;
+    }
+
+    let viewport = client_viewport(hwnd as HWND)?;
+    Some((hglrc, viewport))
+}
+
+fn should_skip_failed_init(
+    generation: u64,
+    delete_epoch: u64,
+    retry_epoch: u64,
+    hglrc: usize,
+) -> bool {
+    FAILED_INIT
+        .try_with(|f| {
+            let Some(failed) = f.get() else {
+                return false;
+            };
+            let matches = match failed {
+                FailedInit::LeaseConflict {
+                    generation: fg,
+                    retry_epoch: fr,
+                    hglrc: fc,
+                } => (fg, fr, fc) == (generation, retry_epoch, hglrc),
+                FailedInit::ContextError {
+                    generation: fg,
+                    delete_epoch: fd,
+                    hglrc: fc,
+                } => (fg, fd, fc) == (generation, delete_epoch, hglrc),
+            };
+            if matches {
+                return true;
+            }
+            f.set(None);
+            false
+        })
+        .unwrap_or(true)
+}
+
+fn on_swap_buffers(hdc: HDC) {
+    match state::lifecycle_state() {
+        state::LifecycleState::Active => {}
+        state::LifecycleState::Stopping => {
+            cleanup_current_thread_session();
+            return;
+        }
+        state::LifecycleState::Idle => return,
+    }
+
+    let Some((hglrc, viewport)) = resolve_active_frame(hdc) else {
+        return;
+    };
+
+    let generation = state::session_generation();
+    let ctx_epoch = CONTEXT_EPOCH.load(Ordering::Acquire);
+    let delete_epoch = DELETE_EPOCH.load(Ordering::Acquire);
+    let retry_epoch = RETRY_EPOCH.load(Ordering::Acquire);
+
+    if should_skip_failed_init(generation, delete_epoch, retry_epoch, hglrc) {
+        return;
+    }
+
+    // On first initialization on this thread, build FrameSession *before* touching RENDER_STATE
+    // so dear-imgui-rs's TLS registers first and outlives RENDER_STATE during LIFO thread exit.
+    let mut initial = if !RENDER_STATE_INIT.try_with(Cell::get).unwrap_or(true) {
+        let Some(rs) = init_render_state(generation, retry_epoch, hglrc, false) else {
+            return;
+        };
+        let _ = RENDER_STATE_INIT.try_with(|f| f.set(true));
+        Some(rs)
+    } else {
+        None
+    };
+
+    let _ = RENDER_STATE.try_with(|cell| {
+        let Ok(mut slot) = cell.0.try_borrow_mut() else {
+            return;
+        };
+
+        let mut released_session = false;
+        if let Some(rs) = initial.take() {
+            *slot = Some(rs);
+        } else if let Some(existing) = slot.as_ref()
+            && (existing.hglrc != hglrc
+                || existing.ctx_epoch != ctx_epoch
+                || existing.generation != generation)
+        {
+            // Context changed, a context was deleted (handles may be reused), or a prior
+            // stop() unhooked before this thread cleaned up: drop without GL calls.
+            clear_tracked_hglrc(existing.hglrc);
+            *slot = None;
+            released_session = true;
+        }
+
+        if slot.is_none() {
+            *slot = init_render_state(generation, retry_epoch, hglrc, released_session);
+        }
+
+        let Some(render_state) = slot.as_mut() else {
+            return;
+        };
+
+        let result = state::with_callback(|callback| {
+            render_state
+                .session
+                .render_frame(viewport, &[], |ctx| callback(ctx))
+        });
+        if let Some(Err(err)) = result {
+            log::error!("OpenGL frame render failed: {err}");
+        }
+    });
+}
+
+fn init_render_state(
+    generation: u64,
+    retry_epoch: u64,
+    hglrc: usize,
+    released_session: bool,
+) -> Option<Box<RenderState>> {
+    let mut acquired_lease = false;
+    let init_res = FrameSession::new(|imgui| {
+        acquired_lease = true;
+        #[cfg(test)]
+        if let Some(hook) = ON_PRESENTER_INIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            hook();
+        }
+        #[cfg(test)]
+        if FORCE_INIT_FAILURE.load(Ordering::Acquire) {
+            return Err("forced init failure".to_string());
+        }
+        OpenGlPresenter::new(imgui)
+    });
+
+    match init_res {
+        Ok(session) => {
+            TRACKED_HGLRC.store(hglrc, Ordering::Release);
+            // Capture CONTEXT_EPOCH after FrameSession::new acquires ImGui's thread lease so any
+            // bump from a prior owner's wglDeleteContext is already visible.
+            let ctx_epoch = CONTEXT_EPOCH.load(Ordering::Acquire);
+            Some(Box::new(RenderState {
+                #[cfg(test)]
+                init_id: NEXT_INIT_ID.fetch_add(1, Ordering::Relaxed),
+                generation,
+                ctx_epoch,
+                hglrc,
+                session,
+            }))
+        }
+        Err(err) => {
+            log::error!("failed to initialize OpenGL presenter: {err}");
+            let failed = if acquired_lease {
+                let delete_epoch = DELETE_EPOCH.load(Ordering::Acquire);
+                // Wake LeaseConflict waiters now that dear-imgui-rs's thread lease is free;
+                // ContextError ignores RETRY_EPOCH so two failing contexts never ping-pong.
+                RETRY_EPOCH.fetch_add(1, Ordering::AcqRel);
+                FailedInit::ContextError {
+                    generation,
+                    delete_epoch,
+                    hglrc,
+                }
+            } else {
+                let mut failed_retry_epoch = retry_epoch;
+                if released_session {
+                    // Wake LeaseConflict waiters after releasing our old session; suppress our own
+                    // retry only if no other thread released the lease concurrently.
+                    let prev_retry = RETRY_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    if prev_retry == retry_epoch {
+                        failed_retry_epoch = prev_retry + 1;
+                    }
+                }
+                FailedInit::LeaseConflict {
+                    generation,
+                    retry_epoch: failed_retry_epoch,
+                    hglrc,
+                }
+            };
+            let _ = FAILED_INIT.try_with(|f| f.set(Some(failed)));
+            None
+        }
+    }
+}
+
+fn log_panic(context: &str, payload: Box<dyn Any + Send>) {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        log::error!("panic caught in {context}: {msg}");
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        log::error!("panic caught in {context}: {msg}");
+    } else {
+        log::error!("panic caught in {context}");
+    }
+}
+
+fn catch_ffi_panic(context: &str, f: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(f))
+        && let Err(nested) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            log_panic(context, payload);
+        }))
+    {
+        // Never allow a double-panic or panicking payload Drop to unwind across extern "system".
+        std::mem::forget(nested);
+    }
+}
+
+fn drop_deleted_context_session(deleted_hglrc: usize) -> bool {
+    let _ = FAILED_INIT.try_with(|f| {
+        if let Some(failed) = f.get()
+            && failed.hglrc() == deleted_hglrc
+        {
+            f.set(None);
+        }
+    });
+    if !RENDER_STATE_INIT.try_with(Cell::get).unwrap_or(false) {
+        return false;
+    }
+    let mut dropped = false;
+    let _ = RENDER_STATE.try_with(|cell| {
+        let Ok(mut slot) = cell.0.try_borrow_mut() else {
+            return;
+        };
+        if slot.as_ref().is_some_and(|rs| rs.hglrc == deleted_hglrc) {
+            *slot = None;
+            dropped = true;
+        }
+    });
+    dropped
+}
+
+unsafe extern "system" fn wgl_delete_context_detour(hglrc: *mut c_void) -> BOOL {
+    let _in_flight = InFlightGuard::enter(&HOOK_IN_FLIGHT);
+    let original_ptr = ORIGINAL_DELETE_CONTEXT.load(Ordering::SeqCst);
+    if original_ptr.is_null() {
+        return 0;
+    }
+
+    let deleted = hglrc as usize;
+    // Claim TRACKED_HGLRC before original() frees the handle so a concurrent thread recycling
+    // the same handle value cannot have its live TRACKED_HGLRC clobbered after original().
+    let was_tracked = deleted != 0
+        && TRACKED_HGLRC
+            .compare_exchange(deleted, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+
+    let original: WglDeleteContextFn = unsafe { std::mem::transmute(original_ptr) };
+    let res = unsafe { original(hglrc) };
+    if res != 0 && deleted != 0 {
+        DELETE_EPOCH.fetch_add(1, Ordering::Release);
+        if was_tracked {
+            // Bump before releasing ImGui's lease so no new RenderState captures a stale CONTEXT_EPOCH.
+            CONTEXT_EPOCH.fetch_add(1, Ordering::Release);
+        }
+        let mut dropped_session = false;
+        catch_ffi_panic("wglDeleteContext hook", || {
+            dropped_session = drop_deleted_context_session(deleted);
+        });
+        if was_tracked || dropped_session {
+            RETRY_EPOCH.fetch_add(1, Ordering::Release);
+        }
+    } else if was_tracked {
+        let _ = TRACKED_HGLRC.compare_exchange(0, deleted, Ordering::AcqRel, Ordering::Acquire);
+    }
+    res
+}
+
+unsafe extern "system" fn wgl_swap_buffers_detour(hdc: HDC) -> BOOL {
+    let _in_flight = InFlightGuard::enter(&HOOK_IN_FLIGHT);
+    let original_ptr = ORIGINAL_SWAP_BUFFERS.load(Ordering::SeqCst);
+
+    catch_ffi_panic("wglSwapBuffers hook", || {
+        on_swap_buffers(hdc);
+    });
+
+    if original_ptr.is_null() {
+        return 0;
+    }
+
+    let original: WglSwapBuffersFn = unsafe { std::mem::transmute(original_ptr) };
+    unsafe { original(hdc) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use dear_imgui_glow::GlVersion;
+    use glow::HasContext;
+    use windows_sys::Win32::Graphics::OpenGL::{
+        SwapBuffers, wglCreateContext, wglDeleteContext, wglMakeCurrent,
+    };
+
+    use crate::Color;
+    use crate::backend::opengl::gl_state::GlCapabilities;
+    use crate::backend::opengl::load_gl_context;
+    use crate::backend::opengl::tests::{
+        TestGlContext, clear_default_framebuffer, has_non_background_pixels, read_screen_pixel,
+        snapshot_gl,
+    };
+
+    type SpyHookFn = Box<dyn FnMut(HDC) + Send>;
+
+    static SPY_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static SPY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SPY_ON_CALL: Mutex<Option<SpyHookFn>> = Mutex::new(None);
+
+    unsafe extern "system" fn spy_swap_buffers(hdc: HDC) -> BOOL {
+        SPY_CALLS.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref mut f) = *SPY_ON_CALL.lock().unwrap_or_else(|e| e.into_inner()) {
+            f(hdc);
+        }
+        let orig_ptr = SPY_ORIGINAL.load(Ordering::Acquire);
+        let orig: WglSwapBuffersFn = unsafe { std::mem::transmute(orig_ptr) };
+        unsafe { orig(hdc) }
+    }
+
+    /// Chained inner detour installed *before* `render_bridge::install()` so it acts as
+    /// the "original presentation" reached by `render-bridge`'s trampoline.
+    struct SwapBuffersSpy {
+        detour: TypedDetour<WglSwapBuffersFn>,
+        target: WglSwapBuffersFn,
+    }
+
+    impl SwapBuffersSpy {
+        fn install() -> Self {
+            let target = resolve_wgl_symbols()
+                .expect("opengl32.dll!wglSwapBuffers")
+                .swap_buffers;
+            SPY_CALLS.store(0, Ordering::Release);
+            *SPY_ON_CALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+            let detour = unsafe {
+                TypedDetour::<WglSwapBuffersFn>::new(target, spy_swap_buffers as WglSwapBuffersFn)
+            }
+            .expect("create spy detour");
+            SPY_ORIGINAL.store(
+                unsafe { detour.trampoline() } as usize as *mut c_void,
+                Ordering::Release,
+            );
+            let mut tx = Transaction::new();
+            tx.enable(&detour);
+            unsafe { tx.commit(Threads::All) }.expect("enable spy detour");
+            Self { detour, target }
+        }
+
+        fn call_wgl_swap(&self, hdc: HDC) -> BOOL {
+            unsafe { (self.target)(hdc) }
+        }
+
+        fn calls(&self) -> usize {
+            SPY_CALLS.load(Ordering::Acquire)
+        }
+
+        fn set_on_call(&self, f: impl FnMut(HDC) + Send + 'static) {
+            *SPY_ON_CALL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+        }
+
+        fn clear_on_call(&self) {
+            *SPY_ON_CALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
+        fn watch_pixel(
+            &self,
+            fb_height: i32,
+            x: i32,
+            y: i32,
+            pred: fn([u8; 4]) -> bool,
+        ) -> Arc<AtomicBool> {
+            let matched = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&matched);
+            self.set_on_call(move |_hdc| {
+                let gl = load_gl_context().expect("active GL in spy");
+                flag.store(pred(read_screen_pixel(&gl, fb_height, x, y)), Ordering::Release);
+            });
+            matched
+        }
+    }
+
+    impl Drop for SwapBuffersSpy {
+        fn drop(&mut self) {
+            self.clear_on_call();
+            let mut tx = Transaction::new();
+            tx.disable(&self.detour);
+            let _ = unsafe { tx.commit(Threads::All) };
+            SPY_ORIGINAL.store(std::ptr::null_mut(), Ordering::Release);
+        }
+    }
+
+    struct StopGuard;
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            FORCE_INIT_FAILURE.store(false, Ordering::Release);
+            *ON_PRESENTER_INIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let _ = crate::stop();
+        }
+    }
+
+    // Tuple fields drop in order: StopGuard runs while IMGUI_TEST_LOCK is still held.
+    fn test_guard() -> (StopGuard, std::sync::MutexGuard<'static, ()>) {
+        let lock = crate::IMGUI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (StopGuard, lock)
+    }
+
+    fn wgl_swap_buffers_fn() -> WglSwapBuffersFn {
+        resolve_wgl_symbols()
+            .expect("opengl32.dll!wglSwapBuffers")
+            .swap_buffers
+    }
+
+    fn is_red(px: [u8; 4]) -> bool {
+        px[0] > 200 && px[1] < 40 && px[2] < 40
+    }
+
+    fn is_green(px: [u8; 4]) -> bool {
+        px[0] < 40 && px[1] > 200 && px[2] < 40
+    }
+
+    fn wait_until(pred: impl Fn() -> bool, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pred() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn explicit_install_order_and_state_restoration() {
+        let _guard = test_guard();
+        let wnd = TestGlContext::new(320, 240);
+        let gl = load_gl_context().expect("load active WGL context");
+        let caps = GlCapabilities::detect(&gl, GlVersion::read(&gl));
+        let spy = SwapBuffersSpy::install();
+
+        // 1) Before explicit install(), wglSwapBuffers calls original directly with no overlay.
+        assert!(!crate::is_installed());
+        clear_default_framebuffer(&gl, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 1);
+        assert!(!has_non_background_pixels(&gl, 0, 0, 320, 240));
+
+        // Clear backbuffer first, then configure distinctive host GL state before snapshotting.
+        clear_default_framebuffer(&gl, 320, 240);
+        unsafe {
+            gl.viewport(5, 9, 111, 77);
+            gl.scissor(2, 4, 50, 40);
+            gl.color_mask(true, false, true, false);
+            gl.enable(glow::DEPTH_TEST);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            if caps.supports_framebuffer_srgb {
+                gl.enable(glow::FRAMEBUFFER_SRGB);
+            }
+        }
+        let host_state = snapshot_gl(&gl, caps);
+
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let cb_events = Arc::clone(&events);
+        crate::install(move |ctx| {
+            cb_events.lock().unwrap().push("callback");
+            assert_eq!(ctx.viewport(), [320.0, 240.0]);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(255, 0, 0, 255));
+            ctx.menu(|ui| {
+                ui.window("Hook Order")
+                    .position([140.0, 20.0], dear_imgui_rs::Condition::Always)
+                    .size([140.0, 100.0], dear_imgui_rs::Condition::Always)
+                    .build(|| ui.text("ordered"));
+            });
+        })
+        .expect("install OpenGL hook");
+
+        // 2) Verify exact order: callback -> draw -> GL state restoration -> original present.
+        let spy_events = Arc::clone(&events);
+        let state_restored_before_present = Arc::new(AtomicBool::new(false));
+        let pixels_drawn_before_present = Arc::new(AtomicBool::new(false));
+        let state_flag = Arc::clone(&state_restored_before_present);
+        let pixels_flag = Arc::clone(&pixels_drawn_before_present);
+        spy.set_on_call(move |_hdc| {
+            spy_events.lock().unwrap().push("original");
+            let gl = load_gl_context().expect("active GL in spy");
+            let caps = GlCapabilities::detect(&gl, GlVersion::read(&gl));
+            let after = snapshot_gl(&gl, caps);
+            state_flag.store(after == host_state, Ordering::Release);
+
+            // Red canvas rect center at (60, 50) + menu pixels in [140..280, 20..120].
+            let rect_px = read_screen_pixel(&gl, 240, 60, 50);
+            let red_ok = rect_px[0] > 200 && rect_px[1] < 40 && rect_px[2] < 40;
+            let menu_ok = has_non_background_pixels(&gl, 140, 240 - 120, 140, 100);
+            pixels_flag.store(red_ok && menu_ok, Ordering::Release);
+        });
+
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 2);
+        assert_eq!(*events.lock().unwrap(), vec!["callback", "original"]);
+        assert!(
+            state_restored_before_present.load(Ordering::Acquire),
+            "host GL state must be restored before original wglSwapBuffers"
+        );
+        assert!(
+            pixels_drawn_before_present.load(Ordering::Acquire),
+            "canvas and menu must be drawn before original wglSwapBuffers"
+        );
+
+        // 3) gdi32::SwapBuffers also routes through wglSwapBuffers once.
+        spy.clear_on_call();
+        events.lock().unwrap().clear();
+        assert_ne!(unsafe { SwapBuffers(wnd.hdc) }, 0);
+        assert_eq!(spy.calls(), 3);
+        assert_eq!(*events.lock().unwrap(), vec!["callback"]);
+
+        // 4) After stop(), callback no longer runs and original presentation still runs once.
+        crate::stop().expect("stop OpenGL hook");
+        events.lock().unwrap().clear();
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 4);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn handles_resize_context_switch_skips_and_callback_panics() {
+        let _guard = test_guard();
+        let wnd1 = TestGlContext::new(320, 240);
+        let gl1 = load_gl_context().expect("load GL context 1");
+        let spy = SwapBuffersSpy::install();
+
+        let last_viewport = Arc::new(Mutex::new([0.0f32; 2]));
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let should_panic = Arc::new(AtomicBool::new(false));
+
+        let vp_cb = Arc::clone(&last_viewport);
+        let calls_cb = Arc::clone(&cb_calls);
+        let panic_cb = Arc::clone(&should_panic);
+        crate::install(move |ctx| {
+            calls_cb.fetch_add(1, Ordering::AcqRel);
+            *vp_cb.lock().unwrap() = ctx.viewport();
+            if panic_cb.swap(false, Ordering::AcqRel) {
+                panic!("simulated client callback panic across FFI");
+            }
+            let [w, h] = ctx.viewport();
+            // Draw near the bottom-right quadrant so resize & context switch are visually verifiable.
+            ctx.canvas().rect_filled(
+                [w - 80.0, h - 80.0],
+                [w - 20.0, h - 20.0],
+                Color::rgba8(0, 255, 0, 255),
+            );
+        })
+        .expect("install OpenGL hook");
+
+        // 1) Initial 320x240 frame.
+        clear_default_framebuffer(&gl1, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd1.hdc), 0);
+        assert_eq!(spy.calls(), 1);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1);
+        assert_eq!(*last_viewport.lock().unwrap(), [320.0, 240.0]);
+
+        // 2) Window resize to 640x480: callback receives new viewport and pixels render at new bottom-right.
+        wnd1.resize(640, 480);
+        assert_eq!(wnd1.client_size(), [640.0, 480.0]);
+        let drawn_resized = spy.watch_pixel(480, 590, 430, is_green);
+        clear_default_framebuffer(&gl1, 640, 480);
+        assert_ne!(spy.call_wgl_swap(wnd1.hdc), 0);
+        assert_eq!(spy.calls(), 2);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+        assert_eq!(*last_viewport.lock().unwrap(), [640.0, 480.0]);
+        assert!(drawn_resized.load(Ordering::Acquire));
+        spy.clear_on_call();
+
+        // 3) Minimized (0x0) window: skip callback, still call original exactly once.
+        wnd1.resize(0, 0);
+        assert_eq!(wnd1.client_size(), [0.0, 0.0]);
+        spy.call_wgl_swap(wnd1.hdc);
+        assert_eq!(spy.calls(), 3);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+
+        // 4) Unavailable OpenGL context (wglMakeCurrent null): skip callback, still call original once.
+        wnd1.resize(320, 240);
+        unsafe {
+            assert_ne!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        }
+        spy.call_wgl_swap(wnd1.hdc);
+        assert_eq!(spy.calls(), 4);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+
+        // 5) Null HDC (WindowFromDC returns null): skip callback, still call original once.
+        unsafe {
+            assert_ne!(wglMakeCurrent(wnd1.hdc, wnd1.hglrc), 0);
+        }
+        spy.call_wgl_swap(std::ptr::null_mut());
+        assert_eq!(spy.calls(), 5);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+
+        // 6) Callback panic: caught before FFI boundary, original still called once, next frame recovers.
+        should_panic.store(true, Ordering::Release);
+        clear_default_framebuffer(&gl1, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd1.hdc), 0);
+        assert_eq!(spy.calls(), 6);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 3);
+
+        clear_default_framebuffer(&gl1, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd1.hdc), 0);
+        assert_eq!(spy.calls(), 7);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 4);
+
+        // 7) OpenGL context change (new HGLRC + HWND): presenter cleanly reinitializes and renders.
+        let wnd2 = TestGlContext::new(400, 300);
+        assert_ne!(wnd1.hglrc, wnd2.hglrc);
+        let gl2 = load_gl_context().expect("load GL context 2");
+        let caps2 = GlCapabilities::detect(&gl2, GlVersion::read(&gl2));
+        let drawn_ctx2 = spy.watch_pixel(300, 350, 250, is_green);
+        clear_default_framebuffer(&gl2, 400, 300);
+        let before2 = snapshot_gl(&gl2, caps2);
+        assert_ne!(spy.call_wgl_swap(wnd2.hdc), 0);
+        assert_eq!(spy.calls(), 8);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 5);
+        assert_eq!(*last_viewport.lock().unwrap(), [400.0, 300.0]);
+        assert!(drawn_ctx2.load(Ordering::Acquire));
+        assert_eq!(snapshot_gl(&gl2, caps2), before2);
+
+        // 8) Destroy-then-recreate window & context (covers opengl32.dll reusing freed HGLRC handles).
+        spy.clear_on_call();
+        drop(gl2);
+        drop(wnd2);
+        drop(gl1);
+        drop(wnd1);
+        let wnd3 = TestGlContext::new(420, 310);
+        let gl3 = load_gl_context().expect("load GL context 3");
+        let caps3 = GlCapabilities::detect(&gl3, GlVersion::read(&gl3));
+        let drawn_ctx3 = spy.watch_pixel(310, 370, 260, is_green);
+        clear_default_framebuffer(&gl3, 420, 310);
+        let before3 = snapshot_gl(&gl3, caps3);
+        assert_ne!(spy.call_wgl_swap(wnd3.hdc), 0);
+        assert_eq!(spy.calls(), 9);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 6);
+        assert_eq!(*last_viewport.lock().unwrap(), [420.0, 310.0]);
+        assert!(drawn_ctx3.load(Ordering::Acquire));
+        assert_eq!(snapshot_gl(&gl3, caps3), before3);
+
+        crate::stop().expect("stop hook");
+        drop(wnd3);
+    }
+
+    #[test]
+    fn recreates_context_on_same_window_and_reuses_presenter_across_windows() {
+        let _guard = test_guard();
+        let mut wnd_a = TestGlContext::new(320, 240);
+        let wnd_b = TestGlContext::new(360, 260);
+        unsafe {
+            assert_ne!(wglMakeCurrent(wnd_a.hdc, wnd_a.hglrc), 0);
+        }
+        let spy = SwapBuffersSpy::install();
+
+        crate::install(|ctx| {
+            let [w, h] = ctx.viewport();
+            ctx.canvas().rect_filled(
+                [w - 60.0, h - 60.0],
+                [w - 10.0, h - 10.0],
+                Color::rgba8(0, 255, 0, 255),
+            );
+        })
+        .expect("install OpenGL hook");
+
+        let tls_snapshot = || {
+            RENDER_STATE.with(|cell| match cell.0.borrow().as_ref() {
+                Some(rs) => (rs.init_id, rs.ctx_epoch),
+                None => panic!("expected live RenderState"),
+            })
+        };
+
+        // 1) Initial frame on wnd_a with shared HGLRC.
+        let gl_a = load_gl_context().expect("load GL A");
+        clear_default_framebuffer(&gl_a, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd_a.hdc), 0);
+        let (init_id_a, epoch_a) = tls_snapshot();
+
+        // 1b) Deleting an unrelated auxiliary context must not bump epoch or rebuild/leak presenter.
+        unsafe {
+            let aux_rc = wglCreateContext(wnd_b.hdc);
+            assert!(!aux_rc.is_null(), "wglCreateContext(aux) failed");
+            assert_ne!(wglDeleteContext(aux_rc), 0, "wglDeleteContext(aux) failed");
+        }
+        clear_default_framebuffer(&gl_a, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd_a.hdc), 0);
+        let (init_id_after_aux, epoch_after_aux) = tls_snapshot();
+        assert_eq!(
+            init_id_after_aux, init_id_a,
+            "unrelated wglDeleteContext must keep live presenter"
+        );
+        assert_eq!(epoch_after_aux, epoch_a);
+        assert_eq!(unsafe { gl_a.get_error() }, glow::NO_ERROR);
+
+        // 2) Switch to wnd_b using the SAME live HGLRC: presenter must be reused without leaking.
+        unsafe {
+            assert_ne!(wglMakeCurrent(wnd_b.hdc, wnd_a.hglrc), 0);
+        }
+        let drawn_b = spy.watch_pixel(260, 325, 225, is_green);
+        clear_default_framebuffer(&gl_a, 360, 260);
+        assert_ne!(spy.call_wgl_swap(wnd_b.hdc), 0);
+        assert!(drawn_b.load(Ordering::Acquire));
+        let (init_id_b, epoch_b) = tls_snapshot();
+        assert_eq!(
+            init_id_b, init_id_a,
+            "presenter must be reused when only HWND changes on a live HGLRC"
+        );
+        assert_eq!(epoch_b, epoch_a);
+        assert_eq!(unsafe { gl_a.get_error() }, glow::NO_ERROR);
+        spy.clear_on_call();
+
+        // 3) Delete and recreate HGLRC on the SAME HWND (wnd_a): CONTEXT_EPOCH must force reinit
+        // even if opengl32.dll reuses the freed HGLRC handle.
+        drop(gl_a);
+        wnd_a.recreate_context();
+        let gl_recreated = load_gl_context().expect("load recreated GL");
+        let caps_recreated = GlCapabilities::detect(&gl_recreated, GlVersion::read(&gl_recreated));
+        let drawn_recreated = spy.watch_pixel(240, 285, 205, is_green);
+        clear_default_framebuffer(&gl_recreated, 320, 240);
+        let before_recreated = snapshot_gl(&gl_recreated, caps_recreated);
+        assert_ne!(spy.call_wgl_swap(wnd_a.hdc), 0);
+        assert!(drawn_recreated.load(Ordering::Acquire));
+        assert_eq!(snapshot_gl(&gl_recreated, caps_recreated), before_recreated);
+        let (init_id_recreated, epoch_recreated) = tls_snapshot();
+        assert_ne!(init_id_recreated, init_id_a);
+        assert_ne!(epoch_recreated, epoch_a);
+
+        crate::stop().expect("stop hook");
+        drop(gl_recreated);
+        drop(wnd_b);
+        drop(wnd_a);
+    }
+
+    #[test]
+    fn concurrent_install_stop_and_reinstall_from_other_thread() {
+        let _guard = test_guard();
+
+        let stop_render = Arc::new(AtomicBool::new(false));
+        let swap_count = Arc::new(AtomicUsize::new(0));
+        let stop_render_bg = Arc::clone(&stop_render);
+        let swap_count_bg = Arc::clone(&swap_count);
+
+        let render_thread = std::thread::spawn(move || {
+            let wnd = TestGlContext::new(320, 240);
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+            while !stop_render_bg.load(Ordering::Acquire) {
+                unsafe {
+                    assert_ne!(wgl_swap_buffers(wnd.hdc), 0);
+                }
+                swap_count_bg.fetch_add(1, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        // Ensure render thread is actively calling wglSwapBuffers before install().
+        wait_until(|| swap_count.load(Ordering::Acquire) >= 3, "initial swaps");
+
+        let cb1_calls = Arc::new(AtomicUsize::new(0));
+        let cb1_counter = Arc::clone(&cb1_calls);
+        crate::install(move |ctx| {
+            cb1_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas().rect_filled(
+                [10.0, 10.0],
+                [50.0, 50.0],
+                Color::rgba8(255, 0, 0, 255),
+            );
+        })
+        .expect("cross-thread install 1");
+
+        wait_until(|| cb1_calls.load(Ordering::Acquire) >= 5, "cb1 frames");
+
+        crate::stop().expect("cross-thread stop 1");
+        let cb1_after_stop = cb1_calls.load(Ordering::Acquire);
+        let swaps_after_stop = swap_count.load(Ordering::Acquire);
+        wait_until(
+            || swap_count.load(Ordering::Acquire) >= swaps_after_stop + 5,
+            "swaps after stop 1",
+        );
+        assert_eq!(
+            cb1_calls.load(Ordering::Acquire),
+            cb1_after_stop,
+            "callback must not run after stop()"
+        );
+
+        let cb2_calls = Arc::new(AtomicUsize::new(0));
+        let cb2_counter = Arc::clone(&cb2_calls);
+        crate::install(move |ctx| {
+            cb2_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.menu(|ui| {
+                ui.window("Reinstalled").build(|| ui.text("ok"));
+            });
+        })
+        .expect("cross-thread reinstall");
+
+        wait_until(|| cb2_calls.load(Ordering::Acquire) >= 5, "cb2 frames");
+        crate::stop().expect("cross-thread stop 2");
+
+        stop_render.store(true, Ordering::Release);
+        render_thread.join().expect("join render thread");
+    }
+
+    #[test]
+    fn failed_init_skips_until_context_or_session_changes() {
+        let _guard = test_guard();
+        let mut wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |_ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+        })
+        .expect("install OpenGL hook");
+
+        let seed_failed = |hglrc: usize| {
+            FAILED_INIT.with(|f| {
+                f.set(Some(FailedInit::ContextError {
+                    generation: state::session_generation(),
+                    delete_epoch: DELETE_EPOCH.load(Ordering::Acquire),
+                    hglrc,
+                }));
+            });
+        };
+
+        // 1) Same (generation, delete_epoch, hglrc): skips callback while calling original once per swap.
+        seed_failed(wnd.hglrc as usize);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 2);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 0);
+        FAILED_INIT.with(|f| assert!(f.get().is_some()));
+
+        // 2) Context recreation bumps delete_epoch -> clears Failed and resumes rendering.
+        wnd.recreate_context();
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 3);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1);
+        FAILED_INIT.with(|f| assert!(f.get().is_none()));
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_some()));
+
+        // 3) Reinstall bumps generation -> stale Failed from a prior generation clears and resumes.
+        let stale_gen = state::session_generation();
+        crate::stop().expect("stop hook");
+        let cb_counter2 = Arc::clone(&cb_calls);
+        crate::install(move |_ctx| {
+            cb_counter2.fetch_add(1, Ordering::AcqRel);
+        })
+        .expect("reinstall hook");
+        assert_ne!(state::session_generation(), stale_gen);
+        FAILED_INIT.with(|f| {
+            f.set(Some(FailedInit::ContextError {
+                generation: stale_gen,
+                delete_epoch: DELETE_EPOCH.load(Ordering::Acquire),
+                hglrc: wnd.hglrc as usize,
+            }));
+        });
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 4);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+        FAILED_INIT.with(|f| assert!(f.get().is_none()));
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_some()));
+
+        crate::stop().expect("final stop");
+    }
+
+    #[test]
+    fn secondary_gl_thread_init_failure_preserves_primary_context_tracking() {
+        let _guard = test_guard();
+        let mut primary = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        crate::install(|ctx| {
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        // 1) Primary render thread initializes and owns the single process ImGui context.
+        let gl1 = load_gl_context().expect("load primary GL");
+        clear_default_framebuffer(&gl1, 320, 240);
+        assert_ne!(spy.call_wgl_swap(primary.hdc), 0);
+        let epoch_before = CONTEXT_EPOCH.load(Ordering::Acquire);
+        assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), primary.hglrc as usize);
+
+        // 2) Secondary GL thread calls wglSwapBuffers: hits ContextAlreadyActive, calls original once,
+        // and must NOT overwrite TRACKED_HGLRC.
+        let secondary = std::thread::spawn(|| {
+            let wnd = TestGlContext::new(160, 120);
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+            assert_ne!(unsafe { wgl_swap_buffers(wnd.hdc) }, 0);
+            FAILED_INIT.with(|f| assert!(f.get().is_some()));
+            assert!(
+                !RENDER_STATE_INIT.with(Cell::get),
+                "failed first init must not register RENDER_STATE before dear-imgui-rs TLS"
+            );
+        });
+        secondary.join().expect("join secondary GL thread");
+        assert_eq!(spy.calls(), 2);
+        assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), primary.hglrc as usize);
+
+        // 3) Recreating the primary context (even with a reused HGLRC handle) must bump CONTEXT_EPOCH
+        // and render cleanly on the new context.
+        drop(gl1);
+        primary.recreate_context();
+        assert_ne!(
+            CONTEXT_EPOCH.load(Ordering::Acquire),
+            epoch_before,
+            "primary context deletion must still bump CONTEXT_EPOCH"
+        );
+
+        let gl2 = load_gl_context().expect("load recreated primary GL");
+        let drawn = spy.watch_pixel(240, 60, 50, is_red);
+        clear_default_framebuffer(&gl2, 320, 240);
+        assert_ne!(spy.call_wgl_swap(primary.hdc), 0);
+        assert!(drawn.load(Ordering::Acquire));
+
+        crate::stop().expect("stop hook");
+        drop(gl2);
+        drop(primary);
+    }
+
+    #[test]
+    fn cleanup_skips_gl_destroy_for_stale_generation_on_recycled_context() {
+        let _guard = test_guard();
+        let mut wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        crate::install(|ctx| {
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [50.0, 50.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install 1");
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+
+        // Stop from another thread so render-thread TLS retains the generation-1 session while unhooked.
+        std::thread::spawn(crate::stop)
+            .join()
+            .expect("join stop thread")
+            .expect("cross-thread stop 1");
+
+        // Recreate context while wglDeleteContext is unhooked (CONTEXT_EPOCH does not change),
+        // then create live host GL objects whose numeric IDs overlap with the old presenter's objects.
+        wnd.recreate_context();
+        let gl = load_gl_context().expect("load recreated GL");
+        let (host_buf1, host_buf2, host_tex) = unsafe {
+            let b1 = gl.create_buffer().expect("host buf 1");
+            let b2 = gl.create_buffer().expect("host buf 2");
+            let tex = gl.create_texture().expect("host tex");
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(b1));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(b2));
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            (b1, b2, tex)
+        };
+
+        // Deterministically simulate opengl32.dll recycling the exact prior HGLRC handle.
+        RENDER_STATE.with(|cell| {
+            let mut slot = cell.0.borrow_mut();
+            let rs = slot
+                .as_mut()
+                .expect("expected stale RenderState from generation 1");
+            rs.hglrc = wnd.hglrc as usize;
+        });
+
+        // Reinstall (generation 2) and stop on the render thread before any frame runs.
+        crate::install(|_ctx| {}).expect("install 2");
+        crate::stop().expect("stop 2");
+
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_none()));
+        unsafe {
+            assert!(gl.is_buffer(host_buf1), "host buffer 1 must not be deleted by stale teardown");
+            assert!(gl.is_buffer(host_buf2), "host buffer 2 must not be deleted by stale teardown");
+            assert!(gl.is_texture(host_tex), "host texture must not be deleted by stale teardown");
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.delete_buffer(host_buf1);
+            gl.delete_buffer(host_buf2);
+            gl.delete_texture(host_tex);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        }
+        drop(gl);
+        drop(wnd);
+    }
+
+    #[test]
+    fn stop_and_install_inside_callback_return_error_without_deadlock() {
+        let _guard = test_guard();
+        let wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        let entered_cb = Arc::new(AtomicBool::new(false));
+        let stop_started = Arc::new(AtomicBool::new(false));
+        let reentrant_stop_rejected = Arc::new(AtomicBool::new(false));
+        let reentrant_install_rejected = Arc::new(AtomicBool::new(false));
+
+        let entered_flag = Arc::clone(&entered_cb);
+        let stop_started_cb = Arc::clone(&stop_started);
+        let stop_flag = Arc::clone(&reentrant_stop_rejected);
+        let install_flag = Arc::clone(&reentrant_install_rejected);
+        crate::install(move |_ctx| {
+            entered_flag.store(true, Ordering::Release);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !stop_started_cb.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            // Wait until the concurrent stop() enters STATE_STOPPING (holding CONTROL_LOCK).
+            while state::lifecycle_state() != state::LifecycleState::Stopping
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            let install_res = crate::install(|_| {});
+            install_flag.store(
+                matches!(install_res, Err(Error::AlreadyInstalled)),
+                Ordering::Release,
+            );
+            let stop_res = crate::stop();
+            stop_flag.store(
+                matches!(stop_res, Err(Error::Internal(_))),
+                Ordering::Release,
+            );
+        })
+        .expect("install OpenGL hook");
+
+        let entered_wait = Arc::clone(&entered_cb);
+        let stop_started_bg = Arc::clone(&stop_started);
+        let stopper = std::thread::spawn(move || {
+            while !entered_wait.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            stop_started_bg.store(true, Ordering::Release);
+            crate::stop()
+        });
+
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 1);
+        stopper
+            .join()
+            .expect("join stopper thread")
+            .expect("concurrent external stop should succeed once callback exits");
+        assert!(
+            reentrant_install_rejected.load(Ordering::Acquire),
+            "install() from inside callback must fail cleanly instead of deadlocking with stop()"
+        );
+        assert!(
+            reentrant_stop_rejected.load(Ordering::Acquire),
+            "stop() from inside callback must fail cleanly instead of deadlocking"
+        );
+        assert!(!crate::is_installed());
+    }
+
+    #[test]
+    fn deleted_context_on_parked_thread_releases_imgui_for_another_thread() {
+        let _guard = test_guard();
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        let deleted_ctx = Arc::new(AtomicBool::new(false));
+        let release_thread_a = Arc::new(AtomicBool::new(false));
+        let deleted_flag = Arc::clone(&deleted_ctx);
+        let release_flag = Arc::clone(&release_thread_a);
+
+        // Thread A renders on a temporary context, deletes it, then stays alive (like a pooled thread).
+        let thread_a = std::thread::spawn(move || {
+            let wnd_a = TestGlContext::new(160, 120);
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_a.hdc) }, 0);
+            drop(wnd_a);
+            RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_none()));
+            deleted_flag.store(true, Ordering::Release);
+
+            while !release_flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        wait_until(
+            || deleted_ctx.load(Ordering::Acquire),
+            "thread A to delete context",
+        );
+
+        // Thread B must now initialize and render cleanly even though Thread A has not exited.
+        let wnd_b = TestGlContext::new(320, 240);
+        let gl_b = load_gl_context().expect("load GL B");
+        let drawn_b = spy.watch_pixel(240, 60, 50, is_red);
+        clear_default_framebuffer(&gl_b, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd_b.hdc), 0);
+        assert!(drawn_b.load(Ordering::Acquire));
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+
+        release_thread_a.store(true, Ordering::Release);
+        thread_a.join().expect("join parked thread A");
+        crate::stop().expect("stop hook");
+        drop(gl_b);
+        drop(wnd_b);
+    }
+
+    #[test]
+    fn exiting_primary_thread_unblocks_waiting_failed_thread() {
+        let _guard = test_guard();
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        let a_ready = Arc::new(AtomicBool::new(false));
+        let a_exit = Arc::new(AtomicBool::new(false));
+        let a_ready_bg = Arc::clone(&a_ready);
+        let a_exit_bg = Arc::clone(&a_exit);
+
+        // Thread A renders on a context, unbinds it, and exits BEFORE wglDeleteContext runs.
+        let thread_a = std::thread::spawn(move || {
+            let wnd_a = TestGlContext::new(160, 120);
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_a.hdc) }, 0);
+            a_ready_bg.store(true, Ordering::Release);
+            while !a_exit_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            unsafe {
+                assert_ne!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+                windows_sys::Win32::Graphics::Gdi::ReleaseDC(wnd_a.hwnd, wnd_a.hdc);
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(wnd_a.hwnd);
+            }
+            // Return HGLRC without calling wglDeleteContext on thread A so TlsSlot::drop runs first.
+            let hglrc = wnd_a.hglrc as usize;
+            std::mem::forget(wnd_a);
+            hglrc
+        });
+
+        wait_until(|| a_ready.load(Ordering::Acquire), "thread A");
+
+        // Thread B attempts its first frame while Thread A owns ImGui -> caches FAILED_INIT
+        // without touching RENDER_STATE (preserving LIFO TLS registration order).
+        let b_failed = Arc::new(AtomicBool::new(false));
+        let b_retry = Arc::new(AtomicBool::new(false));
+        let b_failed_bg = Arc::clone(&b_failed);
+        let b_retry_bg = Arc::clone(&b_retry);
+
+        let thread_b = std::thread::spawn(move || {
+            let wnd_b = TestGlContext::new(320, 240);
+            let gl_b = load_gl_context().expect("load GL B");
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+            FAILED_INIT.with(|f| assert!(f.get().is_some()));
+            assert!(
+                !RENDER_STATE_INIT.with(Cell::get),
+                "failed first init must leave RENDER_STATE unregistered"
+            );
+            b_failed_bg.store(true, Ordering::Release);
+
+            while !b_retry_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            clear_default_framebuffer(&gl_b, 320, 240);
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+            FAILED_INIT.with(|f| assert!(f.get().is_none()));
+            assert!(RENDER_STATE_INIT.with(Cell::get));
+            drop(gl_b);
+            drop(wnd_b);
+        });
+
+        wait_until(|| b_failed.load(Ordering::Acquire), "thread B fail");
+
+        // Thread A exits (TlsSlot::drop releases ImGui + bumps CONTEXT_EPOCH), then main deletes H1.
+        a_exit.store(true, Ordering::Release);
+        let hglrc_a = thread_a.join().expect("join thread A");
+        unsafe {
+            assert_ne!(wglDeleteContext(hglrc_a as *mut c_void), 0);
+        }
+
+        // Thread B must recover automatically on its next swap and render cleanly.
+        let b_drawn = spy.watch_pixel(240, 60, 50, is_red);
+        b_retry.store(true, Ordering::Release);
+        thread_b.join().expect("join thread B");
+
+        assert!(
+            b_drawn.load(Ordering::Acquire),
+            "waiting thread B must recover and render after thread A exits"
+        );
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+        assert_eq!(spy.calls(), 3);
+        crate::stop().expect("stop hook");
+    }
+
+    #[test]
+    fn skips_drawing_when_current_dc_targets_different_window() {
+        let _guard = test_guard();
+        let wnd_a = TestGlContext::new(320, 240);
+        let wnd_b = TestGlContext::new(400, 300);
+        unsafe {
+            assert_ne!(wglMakeCurrent(wnd_a.hdc, wnd_a.hglrc), 0);
+        }
+        let gl_a = load_gl_context().expect("load GL A");
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        // Swapping wnd_b while wnd_a's DC is current must skip drawing and leave wnd_a untouched.
+        clear_default_framebuffer(&gl_a, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd_b.hdc), 0);
+        assert_eq!(spy.calls(), 1);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 0);
+        assert!(!has_non_background_pixels(&gl_a, 0, 0, 320, 240));
+
+        // Swapping the window that actually matches wglGetCurrentDC() renders normally.
+        let drawn_a = spy.watch_pixel(240, 60, 50, is_red);
+        assert_ne!(spy.call_wgl_swap(wnd_a.hdc), 0);
+        assert_eq!(spy.calls(), 2);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1);
+        assert!(drawn_a.load(Ordering::Acquire));
+
+        crate::stop().expect("stop hook");
+        drop(gl_a);
+        drop(wnd_b);
+        drop(wnd_a);
+    }
+
+    #[test]
+    fn cross_thread_delete_clears_tracked_hglrc_and_bumps_epoch() {
+        let _guard = test_guard();
+        let mut wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(0, 255, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), wnd.hglrc as usize);
+        let epoch_before = CONTEXT_EPOCH.load(Ordering::Acquire);
+
+        // Unbind on the render thread and delete the tracked context from another thread.
+        unsafe {
+            assert_ne!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        }
+        let old_hglrc = wnd.hglrc as usize;
+        std::thread::spawn(move || unsafe {
+            assert_ne!(wglDeleteContext(old_hglrc as *mut c_void), 0);
+        })
+        .join()
+        .expect("join deleter thread");
+
+        assert_eq!(
+            TRACKED_HGLRC.load(Ordering::Acquire),
+            0,
+            "cross-thread wglDeleteContext must clear TRACKED_HGLRC"
+        );
+        assert_ne!(
+            CONTEXT_EPOCH.load(Ordering::Acquire),
+            epoch_before,
+            "cross-thread wglDeleteContext must bump CONTEXT_EPOCH"
+        );
+
+        // Recreate a fresh context on the same window (without deleting old_hglrc twice).
+        let new_hglrc = unsafe {
+            let rc = wglCreateContext(wnd.hdc);
+            assert!(!rc.is_null());
+            assert_ne!(wglMakeCurrent(wnd.hdc, rc), 0);
+            rc
+        };
+        wnd.hglrc = new_hglrc;
+
+        let gl = load_gl_context().expect("load recreated GL");
+        let drawn = spy.watch_pixel(240, 60, 50, is_green);
+        clear_default_framebuffer(&gl, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert!(drawn.load(Ordering::Acquire));
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+        assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), wnd.hglrc as usize);
+
+        crate::stop().expect("stop hook");
+        drop(gl);
+        drop(wnd);
+    }
+
+    #[test]
+    fn stale_failed_init_does_not_clear_another_threads_live_tracked_hglrc() {
+        let _guard = test_guard();
+        let primary = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        crate::install(|_ctx| {}).expect("install OpenGL hook");
+        assert_ne!(spy.call_wgl_swap(primary.hdc), 0);
+
+        let live_hglrc = primary.hglrc as usize;
+        let current_gen = state::session_generation();
+        let current_delete_epoch = DELETE_EPOCH.load(Ordering::Acquire);
+        let current_retry = RETRY_EPOCH.load(Ordering::Acquire);
+        assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), live_hglrc);
+
+        // Secondary thread holds a stale FAILED_INIT with the exact same recycled HGLRC handle
+        // from a prior epoch/generation, then swaps and runs cleanup: live TRACKED_HGLRC must survive.
+        std::thread::spawn(move || {
+            let wnd = TestGlContext::new(160, 120);
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+
+            FAILED_INIT.with(|f| {
+                f.set(Some(FailedInit::ContextError {
+                    generation: current_gen,
+                    delete_epoch: current_delete_epoch.wrapping_sub(1),
+                    hglrc: live_hglrc,
+                }));
+            });
+            assert_ne!(unsafe { wgl_swap_buffers(wnd.hdc) }, 0);
+            assert_eq!(
+                TRACKED_HGLRC.load(Ordering::Acquire),
+                live_hglrc,
+                "stale FAILED_INIT in on_swap_buffers must not clear live TRACKED_HGLRC"
+            );
+
+            FAILED_INIT.with(|f| {
+                f.set(Some(FailedInit::ContextError {
+                    generation: current_gen.wrapping_sub(1),
+                    delete_epoch: current_delete_epoch,
+                    hglrc: live_hglrc,
+                }));
+            });
+            cleanup_current_thread_session();
+            assert_eq!(
+                TRACKED_HGLRC.load(Ordering::Acquire),
+                live_hglrc,
+                "stale FAILED_INIT in cleanup must not clear live TRACKED_HGLRC"
+            );
+
+            // A LeaseConflict (ContextThreadConflict) from the *current* generation/epoch
+            // for a handed-off HGLRC must also never clear the new owner's live TRACKED_HGLRC.
+            FAILED_INIT.with(|f| {
+                f.set(Some(FailedInit::LeaseConflict {
+                    generation: current_gen,
+                    retry_epoch: current_retry,
+                    hglrc: live_hglrc,
+                }));
+            });
+            assert_ne!(unsafe { wgl_swap_buffers(wnd.hdc) }, 0);
+            assert_eq!(
+                TRACKED_HGLRC.load(Ordering::Acquire),
+                live_hglrc,
+                "LeaseConflict in on_swap_buffers must not clear live TRACKED_HGLRC"
+            );
+
+            FAILED_INIT.with(|f| {
+                f.set(Some(FailedInit::LeaseConflict {
+                    generation: current_gen,
+                    retry_epoch: current_retry,
+                    hglrc: live_hglrc,
+                }));
+            });
+            cleanup_current_thread_session();
+            assert_eq!(
+                TRACKED_HGLRC.load(Ordering::Acquire),
+                live_hglrc,
+                "LeaseConflict in cleanup must not clear live TRACKED_HGLRC"
+            );
+        })
+        .join()
+        .expect("join secondary thread");
+
+        crate::stop().expect("stop hook");
+        drop(primary);
+    }
+
+    #[test]
+    fn stopping_frame_destroys_session_restores_gl_and_calls_original_once() {
+        let _guard = test_guard();
+        let wnd = TestGlContext::new(320, 240);
+        let gl = load_gl_context().expect("load active GL");
+        let caps = GlCapabilities::detect(&gl, GlVersion::read(&gl));
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [50.0, 50.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        clear_default_framebuffer(&gl, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1);
+        assert_eq!(spy.calls(), 1);
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_some()));
+
+        unsafe {
+            gl.viewport(3, 7, 99, 55);
+            gl.enable(glow::DEPTH_TEST);
+            gl.disable(glow::BLEND);
+            gl.color_mask(true, false, true, false);
+        }
+        let host_state = snapshot_gl(&gl, caps);
+
+        // Simulate a frame arriving on the render thread while stop() has transitioned to Stopping.
+        state::set_stopping_for_test();
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1, "callback must not run during Stopping");
+        assert_eq!(spy.calls(), 2, "original wglSwapBuffers must still run once");
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_none(), "session must be destroyed"));
+        assert_eq!(
+            snapshot_gl(&gl, caps),
+            host_state,
+            "host GL state must be preserved during Stopping teardown"
+        );
+
+        crate::stop().expect("finish stop");
+        drop(gl);
+        drop(wnd);
+    }
+
+    #[test]
+    fn failed_context_switch_releases_imgui_and_wakes_waiting_thread() {
+        let _guard = test_guard();
+
+        let spy = SwapBuffersSpy::install();
+        let wnd_a1 = TestGlContext::new(320, 240);
+        let wnd_a2 = TestGlContext::new(320, 240);
+        unsafe {
+            assert_ne!(wglMakeCurrent(wnd_a1.hdc, wnd_a1.hglrc), 0);
+        }
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(0, 255, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        // 1) Primary thread A initializes on wnd_a1 and owns ImGui's thread lease.
+        assert_ne!(spy.call_wgl_swap(wnd_a1.hdc), 0);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1);
+
+        // 2) Secondary thread B tries to swap while A owns ImGui -> caches FAILED_INIT.
+        let b_failed = Arc::new(AtomicBool::new(false));
+        let b_retry = Arc::new(AtomicBool::new(false));
+        let b_failed_bg = Arc::clone(&b_failed);
+        let b_retry_bg = Arc::clone(&b_retry);
+
+        let thread_b = std::thread::spawn(move || {
+            let wnd_b = TestGlContext::new(320, 240);
+            let gl_b = load_gl_context().expect("load GL B");
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+            FAILED_INIT.with(|f| assert!(f.get().is_some()));
+            b_failed_bg.store(true, Ordering::Release);
+
+            wait_until(|| b_retry_bg.load(Ordering::Acquire), "thread B retry");
+
+            clear_default_framebuffer(&gl_b, 320, 240);
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+            FAILED_INIT.with(|f| assert!(f.get().is_none()));
+            drop(gl_b);
+            drop(wnd_b);
+        });
+
+        wait_until(|| b_failed.load(Ordering::Acquire), "thread B initial fail");
+
+        // 3) Thread A switches to wnd_a2 (without deleting wnd_a1) and fails to reinitialize.
+        // Dropping A's old session frees ImGui and must bump RETRY_EPOCH (without bumping CONTEXT_EPOCH).
+        unsafe {
+            assert_ne!(wglMakeCurrent(wnd_a2.hdc, wnd_a2.hglrc), 0);
+        }
+        let ctx_before = CONTEXT_EPOCH.load(Ordering::Acquire);
+        let retry_before = RETRY_EPOCH.load(Ordering::Acquire);
+        FORCE_INIT_FAILURE.store(true, Ordering::Release);
+        assert_ne!(spy.call_wgl_swap(wnd_a2.hdc), 0);
+        FORCE_INIT_FAILURE.store(false, Ordering::Release);
+        assert_eq!(
+            CONTEXT_EPOCH.load(Ordering::Acquire),
+            ctx_before,
+            "failed context switch without wglDeleteContext must not bump CONTEXT_EPOCH"
+        );
+        assert_ne!(
+            RETRY_EPOCH.load(Ordering::Acquire),
+            retry_before,
+            "failed context switch after releasing session must bump RETRY_EPOCH"
+        );
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_none()));
+
+        // 4) Thread B retries and renders cleanly on its next frame.
+        let b_drawn = spy.watch_pixel(240, 60, 50, is_green);
+        b_retry.store(true, Ordering::Release);
+        thread_b.join().expect("join thread B");
+
+        assert!(
+            b_drawn.load(Ordering::Acquire),
+            "waiting thread B must recover once thread A releases ImGui on failed context switch"
+        );
+        assert_eq!(cb_calls.load(Ordering::Acquire), 2);
+
+        crate::stop().expect("stop hook");
+        drop(wnd_a2);
+        drop(wnd_a1);
+    }
+
+    #[test]
+    fn retry_epoch_bump_preserves_live_presenter() {
+        let _guard = test_guard();
+        let wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        crate::install(|ctx| {
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [50.0, 50.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        let init_id_before = RENDER_STATE.with(|cell| {
+            cell.0
+                .borrow()
+                .as_ref()
+                .expect("expected live RenderState")
+                .init_id
+        });
+
+        // Simulate a concurrent lease-release wakeup (TlsSlot::drop / failed switch) after this
+        // thread already acquired ImGui: live RenderState must NOT be rebuilt.
+        RETRY_EPOCH.fetch_add(1, Ordering::Release);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        let init_id_after = RENDER_STATE.with(|cell| {
+            cell.0
+                .borrow()
+                .as_ref()
+                .expect("expected live RenderState")
+                .init_id
+        });
+        assert_eq!(
+            init_id_after, init_id_before,
+            "RETRY_EPOCH bump must not invalidate or rebuild a live presenter"
+        );
+
+        crate::stop().expect("stop hook");
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_none()));
+        drop(wnd);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    unsafe fn patch_first_byte(addr: *mut u8, byte: u8) -> u8 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualProtect(
+                address: *const c_void,
+                size: usize,
+                new_protect: u32,
+                old_protect: *mut u32,
+            ) -> BOOL;
+        }
+        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+        let mut old_protect = 0u32;
+        unsafe {
+            assert_ne!(
+                VirtualProtect(addr.cast(), 1, PAGE_EXECUTE_READWRITE, &mut old_protect),
+                0
+            );
+            let prev = std::ptr::read_volatile(addr);
+            std::ptr::write_volatile(addr, byte);
+            let mut ignored = 0u32;
+            assert_ne!(VirtualProtect(addr.cast(), 1, old_protect, &mut ignored), 0);
+            prev
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    struct RestoreByte {
+        addr: *mut u8,
+        orig: u8,
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    impl Drop for RestoreByte {
+        fn drop(&mut self) {
+            unsafe {
+                patch_first_byte(self.addr, self.orig);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[unsafe(naked)]
+    unsafe extern "system" fn dummy_delete(_hglrc: *mut c_void) -> BOOL {
+        #[cfg(target_arch = "x86")]
+        std::arch::naked_asm!(
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "mov eax, 1",
+            "ret 4",
+        );
+        #[cfg(target_arch = "x86_64")]
+        std::arch::naked_asm!(
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "nop",
+            "mov eax, 1",
+            "ret",
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn install_rebuilds_on_target_modified_and_clears_trampolines_on_error() {
+        let _lock = crate::IMGUI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        #[unsafe(naked)]
+        unsafe extern "system" fn dummy_swap(_hdc: HDC) -> BOOL {
+            #[cfg(target_arch = "x86")]
+            std::arch::naked_asm!(
+                ".byte 0x66, 0x90",
+                "nop",
+                "nop",
+                "nop",
+                "nop",
+                "nop",
+                "nop",
+                "mov eax, 42",
+                "ret 4",
+            );
+            #[cfg(target_arch = "x86_64")]
+            std::arch::naked_asm!(
+                ".byte 0x66, 0x90",
+                "nop",
+                "nop",
+                "nop",
+                "nop",
+                "nop",
+                "nop",
+                "mov eax, 42",
+                "ret",
+            );
+        }
+
+        unsafe extern "system" fn dummy_ctx() -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn dummy_dc() -> HDC {
+            std::ptr::null_mut()
+        }
+
+        // Clear any cached real WGL detours so ORIGINAL_* matches local_slot cleanly.
+        {
+            let mut active = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            clear_hook_entry(&mut active);
+        }
+
+        let symbols = WglSymbols {
+            swap_buffers: dummy_swap as WglSwapBuffersFn,
+            get_current_context: dummy_ctx as WglGetCurrentContextFn,
+            get_current_dc: dummy_dc as WglGetCurrentDcFn,
+            delete_context: dummy_delete as WglDeleteContextFn,
+        };
+
+        let mut local_slot: Option<HookEntry> = None;
+        install_hook_entry(&mut local_slot, &symbols).expect("initial dummy install");
+        assert_eq!(unsafe { dummy_swap(std::ptr::null_mut()) }, 42);
+
+        // Disable while keeping local_slot cached (same state as stop()).
+        {
+            let entry = local_slot.as_ref().unwrap();
+            let mut tx = Transaction::new();
+            tx.disable(&entry.swap_detour).disable(&entry.delete_detour);
+            unsafe { tx.commit(Threads::All) }.expect("disable dummy detours");
+        }
+
+        // Simulate a third-party overlay modifying the target prolog (0x66 0x90 -> 0x90 0x90).
+        let target_addr = dummy_swap as *const () as *mut u8;
+        let orig_byte = unsafe { patch_first_byte(target_addr, 0x90) };
+        let _restore = RestoreByte {
+            addr: target_addr,
+            orig: orig_byte,
+        };
+        assert_ne!(orig_byte, 0x90);
+
+        // Hold an in-flight detour guard on another thread: rebuild must wait for it to drain
+        // before freeing the old trampolines.
+        let in_flight_entered = Arc::new(AtomicBool::new(false));
+        let in_flight_released = Arc::new(AtomicBool::new(false));
+        let entered_bg = Arc::clone(&in_flight_entered);
+        let released_bg = Arc::clone(&in_flight_released);
+        let late_caller = std::thread::spawn(move || {
+            let _guard = InFlightGuard::enter(&HOOK_IN_FLIGHT);
+            entered_bg.store(true, Ordering::Release);
+            // Wait until clear_hook_entry has nulled ORIGINAL_SWAP_BUFFERS before releasing.
+            wait_until(
+                || ORIGINAL_SWAP_BUFFERS.load(Ordering::Acquire).is_null(),
+                "clear_hook_entry to null ORIGINAL_SWAP_BUFFERS",
+            );
+            released_bg.store(true, Ordering::Release);
+        });
+        wait_until(
+            || in_flight_entered.load(Ordering::Acquire),
+            "late caller to enter HOOK_IN_FLIGHT",
+        );
+
+        // Reinstall must hit TargetModified, drain HOOK_IN_FLIGHT, rebuild cleanly, and remain callable.
+        install_hook_entry(&mut local_slot, &symbols)
+            .expect("reinstall must recover from TargetModified");
+        late_caller.join().expect("join late caller");
+        assert!(in_flight_released.load(Ordering::Acquire));
+        assert_eq!(unsafe { dummy_swap(std::ptr::null_mut()) }, 42);
+        assert!(!ORIGINAL_SWAP_BUFFERS.load(Ordering::Acquire).is_null());
+        assert!(!ORIGINAL_DELETE_CONTEXT.load(Ordering::Acquire).is_null());
+
+        // Disable again, then trigger a failing rebuild with a non-executable delete target:
+        // stale trampolines must be nulled rather than left dangling.
+        {
+            let entry = local_slot.as_ref().unwrap();
+            let mut tx = Transaction::new();
+            tx.disable(&entry.swap_detour).disable(&entry.delete_detour);
+            unsafe { tx.commit(Threads::All) }.expect("disable rebuilt detours");
+        }
+        let non_exec = [0x90u8; 16];
+        let bad_symbols = WglSymbols {
+            swap_buffers: dummy_swap as WglSwapBuffersFn,
+            get_current_context: dummy_ctx as WglGetCurrentContextFn,
+            get_current_dc: dummy_dc as WglGetCurrentDcFn,
+            delete_context: unsafe {
+                std::mem::transmute::<*const u8, WglDeleteContextFn>(non_exec.as_ptr())
+            },
+        };
+        let err = install_hook_entry(&mut local_slot, &bad_symbols)
+            .expect_err("non-executable target must fail rebuild");
+        assert!(matches!(err, Error::HookInstallFailed(_)));
+        assert!(local_slot.is_none());
+        assert!(
+            ORIGINAL_SWAP_BUFFERS.load(Ordering::Acquire).is_null(),
+            "failed rebuild must not leave a dangling ORIGINAL_SWAP_BUFFERS pointer"
+        );
+        assert!(
+            ORIGINAL_DELETE_CONTEXT.load(Ordering::Acquire).is_null(),
+            "failed rebuild must not leave a dangling ORIGINAL_DELETE_CONTEXT pointer"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn stop_drops_callback_and_cleans_up_session_on_hook_remove_failure() {
+        let _guard = test_guard();
+        let wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        let cb_dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let flag = DropFlag(Arc::clone(&cb_dropped));
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+
+        crate::install(move |ctx| {
+            let _ = &flag;
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [50.0, 50.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1);
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_some()));
+
+        // Redirect delete_detour onto an isolated dummy function so we can trigger TargetModified
+        // during tx.disable() without ever patching live opengl32.dll!wglDeleteContext.
+        {
+            let mut active = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = active.as_mut().expect("active hook installed");
+            let dummy_detour = unsafe {
+                TypedDetour::<WglDeleteContextFn>::new(
+                    dummy_delete as WglDeleteContextFn,
+                    wgl_delete_context_detour as WglDeleteContextFn,
+                )
+            }
+            .expect("create dummy delete detour");
+            let mut tx = Transaction::new();
+            tx.disable(&entry.delete_detour).enable(&dummy_detour);
+            unsafe { tx.commit(Threads::All) }.expect("swap delete detour to dummy target");
+            entry.delete_target = dummy_delete as *const () as usize;
+            entry.delete_detour = dummy_detour;
+        }
+
+        let delete_addr = dummy_delete as *const () as *mut u8;
+        let orig_byte = unsafe { patch_first_byte(delete_addr, 0x90) };
+        let restore = RestoreByte {
+            addr: delete_addr,
+            orig: orig_byte,
+        };
+        assert_ne!(orig_byte, 0x90);
+
+        let err = crate::stop().expect_err("stop must fail while external patch sits on hook target");
+        assert!(matches!(err, Error::HookRemoveFailed(_)));
+        assert!(
+            cb_dropped.load(Ordering::Acquire),
+            "client callback must be dropped even when hook removal fails"
+        );
+        RENDER_STATE.with(|cell| {
+            assert!(
+                cell.0.borrow().is_none(),
+                "current-thread GL session must be cleaned up when hook removal fails"
+            );
+        });
+        assert!(!crate::is_installed());
+        assert!(state::lifecycle_state() == state::LifecycleState::Stopping);
+        assert!(matches!(crate::install(|_| {}), Err(Error::AlreadyInstalled)));
+
+        // Frames passing through the still-active swap hook skip the dropped callback and present once.
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 2);
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1);
+
+        // Once the external patch is removed, retrying stop() completes and allows reinstalling.
+        drop(restore);
+        crate::stop().expect("retry stop after external patch is removed");
+        assert!(state::lifecycle_state() == state::LifecycleState::Idle);
+        crate::install(|_| {}).expect("reinstall after clean stop");
+        crate::stop().expect("final stop");
+        drop(wnd);
+    }
+
+    #[test]
+    fn init_captures_context_epoch_after_acquiring_lease() {
+        let _guard = test_guard();
+        let wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        crate::install(|ctx| {
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [50.0, 50.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        // Simulate a concurrent wglDeleteContext bumping CONTEXT_EPOCH between on_swap_buffers's
+        // initial load and FrameSession::new acquiring ImGui's thread lease.
+        *ON_PRESENTER_INIT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(|| {
+            CONTEXT_EPOCH.fetch_add(1, Ordering::Release);
+        }));
+
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        let (init_id_1, captured_epoch) = RENDER_STATE.with(|cell| {
+            let slot = cell.0.borrow();
+            let rs = slot.as_ref().expect("expected live RenderState");
+            (rs.init_id, rs.ctx_epoch)
+        });
+        assert_eq!(captured_epoch, CONTEXT_EPOCH.load(Ordering::Acquire));
+
+        // Next frame must reuse the same presenter instead of dropping & leaking it.
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        let init_id_2 = RENDER_STATE.with(|cell| {
+            cell.0
+                .borrow()
+                .as_ref()
+                .expect("expected live RenderState")
+                .init_id
+        });
+        assert_eq!(init_id_2, init_id_1);
+
+        crate::stop().expect("stop hook");
+        drop(wnd);
+    }
+
+    #[test]
+    fn failed_presenter_init_wakes_conflicting_thread_without_hijacking_tracking() {
+        let _guard = test_guard();
+        let wnd_a = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(0, 255, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        let b_ready = Arc::new(AtomicBool::new(false));
+        let b_go_conflict = Arc::new(AtomicBool::new(false));
+        let b_conflicted = Arc::new(AtomicBool::new(false));
+        let b_go_retry = Arc::new(AtomicBool::new(false));
+
+        let b_ready_bg = Arc::clone(&b_ready);
+        let b_go_conflict_bg = Arc::clone(&b_go_conflict);
+        let b_conflicted_bg = Arc::clone(&b_conflicted);
+        let b_go_retry_bg = Arc::clone(&b_go_retry);
+
+        let thread_b = std::thread::spawn(move || {
+            let wnd_b = TestGlContext::new(320, 240);
+            let gl_b = load_gl_context().expect("load GL B");
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+            b_ready_bg.store(true, Ordering::Release);
+
+            // 1) Swap while Thread A holds ImGui's lease inside OpenGlPresenter::new.
+            wait_until(
+                || b_go_conflict_bg.load(Ordering::Acquire),
+                "thread A to enter presenter init",
+            );
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+            FAILED_INIT.with(|f| assert!(f.get().is_some()));
+            assert_eq!(
+                TRACKED_HGLRC.load(Ordering::Acquire),
+                0,
+                "ContextThreadConflict must not claim TRACKED_HGLRC"
+            );
+            b_conflicted_bg.store(true, Ordering::Release);
+
+            // 2) After Thread A's presenter init fails and releases ImGui, Thread B must recover.
+            wait_until(|| b_go_retry_bg.load(Ordering::Acquire), "thread B retry");
+            clear_default_framebuffer(&gl_b, 320, 240);
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+            FAILED_INIT.with(|f| assert!(f.get().is_none()));
+            drop(gl_b);
+            drop(wnd_b);
+        });
+
+        wait_until(|| b_ready.load(Ordering::Acquire), "thread B ready");
+
+        let go_conflict = Arc::clone(&b_go_conflict);
+        let conflicted = Arc::clone(&b_conflicted);
+        *ON_PRESENTER_INIT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            go_conflict.store(true, Ordering::Release);
+            wait_until(
+                || conflicted.load(Ordering::Acquire),
+                "thread B conflict attempt",
+            );
+        }));
+
+        // Thread A acquires ImGui's lease, lets Thread B conflict, then fails presenter init.
+        FORCE_INIT_FAILURE.store(true, Ordering::Release);
+        assert_ne!(spy.call_wgl_swap(wnd_a.hdc), 0);
+        FORCE_INIT_FAILURE.store(false, Ordering::Release);
+        assert_eq!(
+            TRACKED_HGLRC.load(Ordering::Acquire),
+            0,
+            "failed presenter init must not occupy the live TRACKED_HGLRC slot"
+        );
+
+        let b_drawn = spy.watch_pixel(240, 60, 50, is_green);
+        b_go_retry.store(true, Ordering::Release);
+        thread_b.join().expect("join thread B");
+
+        assert!(
+            b_drawn.load(Ordering::Acquire),
+            "thread B must wake up and render after thread A's failed presenter init releases ImGui"
+        );
+        assert_eq!(cb_calls.load(Ordering::Acquire), 1);
+
+        crate::stop().expect("stop hook");
+        drop(wnd_a);
+    }
+
+    #[test]
+    fn two_failing_contexts_do_not_ping_pong_retries() {
+        let _guard = test_guard();
+        let wnd_a = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        crate::install(|_ctx| {}).expect("install OpenGL hook");
+        FORCE_INIT_FAILURE.store(true, Ordering::Release);
+
+        let b_ready = Arc::new(AtomicBool::new(false));
+        let b_turn = Arc::new(AtomicUsize::new(0));
+        let b_done = Arc::new(AtomicUsize::new(0));
+        let b_ready_bg = Arc::clone(&b_ready);
+        let b_turn_bg = Arc::clone(&b_turn);
+        let b_done_bg = Arc::clone(&b_done);
+
+        let thread_b = std::thread::spawn(move || {
+            let wnd_b = TestGlContext::new(160, 120);
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+            b_ready_bg.store(true, Ordering::Release);
+            for step in 1..=3 {
+                wait_until(|| b_turn_bg.load(Ordering::Acquire) >= step, "thread B step");
+                assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+                b_done_bg.store(step, Ordering::Release);
+            }
+        });
+
+        // Wait for TestGlContext::new's bootstrap wglDeleteContext(temp_rc) before starting the loop.
+        wait_until(|| b_ready.load(Ordering::Acquire), "thread B ready");
+        let retry_start = RETRY_EPOCH.load(Ordering::Acquire);
+
+        for step in 1..=3 {
+            assert_ne!(spy.call_wgl_swap(wnd_a.hdc), 0);
+            b_turn.store(step, Ordering::Release);
+            wait_until(|| b_done.load(Ordering::Acquire) >= step, "thread B done");
+        }
+
+        thread_b.join().expect("join thread B");
+        FORCE_INIT_FAILURE.store(false, Ordering::Release);
+
+        assert_eq!(
+            RETRY_EPOCH.load(Ordering::Acquire),
+            retry_start + 2,
+            "each failing context must fail once without waking the other on subsequent frames"
+        );
+        assert_eq!(spy.calls(), 6);
+
+        crate::stop().expect("stop hook");
+        drop(wnd_a);
+    }
+
+    #[test]
+    fn wgl_delete_context_preserves_tracking_on_failure_and_recycled_handle_race() {
+        let _guard = test_guard();
+        let primary = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        // Chained inner detour on wglDeleteContext to simulate another thread recycling the freed
+        // handle and writing TRACKED_HGLRC right after real wglDeleteContext succeeds.
+        static INNER_DELETE_ORIG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+        static SIMULATE_RECYCLE_FOR: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn inner_delete_spy(hglrc: *mut c_void) -> BOOL {
+            let orig_ptr = INNER_DELETE_ORIG.load(Ordering::Acquire);
+            let orig: WglDeleteContextFn = unsafe { std::mem::transmute(orig_ptr) };
+            let res = unsafe { orig(hglrc) };
+            let target = SIMULATE_RECYCLE_FOR.load(Ordering::Acquire);
+            if res != 0 && target != 0 && hglrc as usize == target {
+                TRACKED_HGLRC.store(target, Ordering::Release);
+            }
+            res
+        }
+
+        // Clear any cached hook entry so inner_delete_spy chains strictly underneath render-bridge.
+        {
+            let mut active = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            clear_hook_entry(&mut active);
+        }
+
+        let delete_target = resolve_wgl_symbols()
+            .expect("opengl32.dll!wglDeleteContext")
+            .delete_context;
+        let inner_detour = unsafe {
+            TypedDetour::<WglDeleteContextFn>::new(
+                delete_target,
+                inner_delete_spy as WglDeleteContextFn,
+            )
+        }
+        .expect("create inner delete spy");
+        INNER_DELETE_ORIG.store(
+            unsafe { inner_detour.trampoline() } as usize as *mut c_void,
+            Ordering::Release,
+        );
+        {
+            let mut tx = Transaction::new();
+            tx.enable(&inner_detour);
+            unsafe { tx.commit(Threads::All) }.expect("enable inner delete spy");
+        }
+        struct InnerDeleteGuard(TypedDetour<WglDeleteContextFn>);
+        impl Drop for InnerDeleteGuard {
+            fn drop(&mut self) {
+                SIMULATE_RECYCLE_FOR.store(0, Ordering::Release);
+                let _ = crate::stop();
+                {
+                    let mut active = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+                    clear_hook_entry(&mut active);
+                }
+                let mut tx = Transaction::new();
+                tx.disable(&self.0);
+                let _ = unsafe { tx.commit(Threads::All) };
+                INNER_DELETE_ORIG.store(std::ptr::null_mut(), Ordering::Release);
+            }
+        }
+        let _inner_guard = InnerDeleteGuard(inner_detour);
+
+        crate::install(|_ctx| {}).expect("install OpenGL hook");
+        assert_ne!(spy.call_wgl_swap(primary.hdc), 0);
+
+        let live_hglrc = primary.hglrc as usize;
+        assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), live_hglrc);
+        let ctx_epoch_before = CONTEXT_EPOCH.load(Ordering::Acquire);
+
+        // 1) Failed wglDeleteContext (context is still current on main thread) must restore TRACKED_HGLRC.
+        std::thread::spawn(move || unsafe {
+            assert_eq!(
+                wglDeleteContext(live_hglrc as *mut c_void),
+                0,
+                "deleting a context current on another thread must fail"
+            );
+        })
+        .join()
+        .expect("join failing deleter");
+        assert_eq!(
+            TRACKED_HGLRC.load(Ordering::Acquire),
+            live_hglrc,
+            "failed wglDeleteContext must restore TRACKED_HGLRC"
+        );
+        assert_eq!(
+            CONTEXT_EPOCH.load(Ordering::Acquire),
+            ctx_epoch_before,
+            "failed wglDeleteContext must not bump CONTEXT_EPOCH"
+        );
+
+        // 2) ABA race: an untracked handle deleted after its prior owner exited must not clobber
+        // a newly recycled TRACKED_HGLRC written right after original(hglrc) frees the handle.
+        let aux_hglrc = unsafe {
+            let rc = wglCreateContext(primary.hdc);
+            assert!(!rc.is_null());
+            rc
+        };
+        assert_ne!(aux_hglrc as usize, live_hglrc);
+        let ctx_epoch_before_aba = CONTEXT_EPOCH.load(Ordering::Acquire);
+        SIMULATE_RECYCLE_FOR.store(aux_hglrc as usize, Ordering::Release);
+        assert_ne!(unsafe { wglDeleteContext(aux_hglrc) }, 0);
+        SIMULATE_RECYCLE_FOR.store(0, Ordering::Release);
+
+        assert_eq!(
+            TRACKED_HGLRC.load(Ordering::Acquire),
+            aux_hglrc as usize,
+            "wglDeleteContext must not clobber a recycled TRACKED_HGLRC acquired after original()"
+        );
+        assert_eq!(
+            CONTEXT_EPOCH.load(Ordering::Acquire),
+            ctx_epoch_before_aba,
+            "untracked wglDeleteContext must not bump CONTEXT_EPOCH for a recycled handle"
+        );
+
+        // Restore live_hglrc before teardown.
+        TRACKED_HGLRC.store(live_hglrc, Ordering::Release);
+        crate::stop().expect("stop hook");
+        drop(primary);
+    }
+
+    #[test]
+    fn failed_context_recovers_after_cross_thread_delete_while_another_context_is_tracked() {
+        let _guard = test_guard();
+        let mut wnd_a = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(0, 255, 0, 255));
+        })
+        .expect("install OpenGL hook");
+
+        // 1) Main thread fails presenter init on wnd_a -> caches FailedInit::ContextError.
+        FORCE_INIT_FAILURE.store(true, Ordering::Release);
+        assert_ne!(spy.call_wgl_swap(wnd_a.hdc), 0);
+        FORCE_INIT_FAILURE.store(false, Ordering::Release);
+        FAILED_INIT.with(|f| assert!(matches!(f.get(), Some(FailedInit::ContextError { .. }))));
+
+        // 2) Thread B initializes cleanly on wnd_b and owns TRACKED_HGLRC.
+        let b_ready = Arc::new(AtomicBool::new(false));
+        let b_exit = Arc::new(AtomicBool::new(false));
+        let b_ready_bg = Arc::clone(&b_ready);
+        let b_exit_bg = Arc::clone(&b_exit);
+        let thread_b = std::thread::spawn(move || {
+            let wnd_b = TestGlContext::new(200, 150);
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+            let tracked = wnd_b.hglrc as usize;
+            assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), tracked);
+            b_ready_bg.store(true, Ordering::Release);
+            wait_until(|| b_exit_bg.load(Ordering::Acquire), "thread B exit");
+            // Verify Thread B's presenter was never invalidated by deleting wnd_a.
+            assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
+            drop(wnd_b);
+        });
+        wait_until(|| b_ready.load(Ordering::Acquire), "thread B ready");
+
+        let live_b = TRACKED_HGLRC.load(Ordering::Acquire);
+        assert_ne!(live_b, 0);
+        let ctx_epoch_before = CONTEXT_EPOCH.load(Ordering::Acquire);
+        let delete_epoch_before = DELETE_EPOCH.load(Ordering::Acquire);
+
+        // 3) Unbind wnd_a on main thread and delete its context from a third thread while Thread B is live.
+        let old_hglrc_a = wnd_a.hglrc as usize;
+        unsafe {
+            assert_ne!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        }
+        std::thread::spawn(move || unsafe {
+            assert_ne!(wglDeleteContext(old_hglrc_a as *mut c_void), 0);
+        })
+        .join()
+        .expect("join deleter of wnd_a");
+
+        assert_eq!(
+            TRACKED_HGLRC.load(Ordering::Acquire),
+            live_b,
+            "deleting failed wnd_a must not disturb Thread B's live TRACKED_HGLRC"
+        );
+        assert_eq!(
+            CONTEXT_EPOCH.load(Ordering::Acquire),
+            ctx_epoch_before,
+            "deleting failed wnd_a must not bump CONTEXT_EPOCH"
+        );
+        assert_ne!(
+            DELETE_EPOCH.load(Ordering::Acquire),
+            delete_epoch_before,
+            "deleting failed wnd_a must bump DELETE_EPOCH"
+        );
+
+        // 4) Thread B exits (releasing ImGui); main recreates wnd_a's context and forces FAILED_INIT
+        // to carry the new handle value to deterministically test handle reuse recovery.
+        b_exit.store(true, Ordering::Release);
+        thread_b.join().expect("join thread B");
+
+        let new_hglrc_a = unsafe {
+            let rc = wglCreateContext(wnd_a.hdc);
+            assert!(!rc.is_null());
+            assert_ne!(wglMakeCurrent(wnd_a.hdc, rc), 0);
+            rc
+        };
+        wnd_a.hglrc = new_hglrc_a;
+        FAILED_INIT.with(|f| {
+            if let Some(FailedInit::ContextError {
+                generation,
+                delete_epoch,
+                ..
+            }) = f.get()
+            {
+                f.set(Some(FailedInit::ContextError {
+                    generation,
+                    delete_epoch,
+                    hglrc: new_hglrc_a as usize,
+                }));
+            }
+        });
+
+        let gl_a = load_gl_context().expect("load recreated GL A");
+        let drawn_a = spy.watch_pixel(240, 60, 50, is_green);
+        clear_default_framebuffer(&gl_a, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd_a.hdc), 0);
+        assert!(
+            drawn_a.load(Ordering::Acquire),
+            "main thread must recover after cross-thread delete bumped DELETE_EPOCH"
+        );
+        FAILED_INIT.with(|f| assert!(f.get().is_none()));
+        assert_eq!(cb_calls.load(Ordering::Acquire), 3);
+
+        crate::stop().expect("stop hook");
+        drop(gl_a);
+        drop(wnd_a);
+    }
+}
