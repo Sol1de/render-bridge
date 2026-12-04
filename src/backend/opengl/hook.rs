@@ -2,7 +2,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -30,13 +30,15 @@ struct WglSymbols {
 }
 
 struct HookEntry {
-    swap_target: usize,
-    delete_target: usize,
     swap_detour: TypedDetour<WglSwapBuffersFn>,
     delete_detour: TypedDetour<WglDeleteContextFn>,
 }
 
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 static ACTIVE_HOOK: Mutex<Option<HookEntry>> = Mutex::new(None);
+static SHUTDOWN_LOCK: Mutex<usize> = Mutex::new(0);
+static SHUTDOWN_CVAR: Condvar = Condvar::new();
 static ORIGINAL_SWAP_BUFFERS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIGINAL_DELETE_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static WGL_GET_CURRENT_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -56,6 +58,36 @@ static FORCE_INIT_FAILURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 static ON_PRESENTER_INIT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+#[cfg(test)]
+// Stored as `timeout_ms + 1` so 0 means "use DEFAULT_SHUTDOWN_TIMEOUT".
+static TEST_SHUTDOWN_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn lock_shutdown() -> MutexGuard<'static, usize> {
+    SHUTDOWN_LOCK.lock().unwrap_or_else(|e| {
+        SHUTDOWN_LOCK.clear_poison();
+        e.into_inner()
+    })
+}
+
+struct LiveSessionGuard;
+
+impl LiveSessionGuard {
+    fn acquire() -> Self {
+        let mut live = lock_shutdown();
+        *live += 1;
+        Self
+    }
+}
+
+impl Drop for LiveSessionGuard {
+    fn drop(&mut self) {
+        let mut live = lock_shutdown();
+        *live = live.saturating_sub(1);
+        if *live == 0 {
+            SHUTDOWN_CVAR.notify_all();
+        }
+    }
+}
 
 struct RenderState {
     #[cfg(test)]
@@ -63,7 +95,9 @@ struct RenderState {
     generation: u64,
     ctx_epoch: u64,
     hglrc: usize,
+    // Drop `session` before `_live_guard` so stop() wakes only after GL/ImGui teardown finishes.
     session: FrameSession<OpenGlPresenter>,
+    _live_guard: LiveSessionGuard,
 }
 
 struct TlsSlot(RefCell<Option<Box<RenderState>>>);
@@ -157,8 +191,6 @@ fn build_hook_entry(symbols: &WglSymbols) -> Result<HookEntry, Error> {
     ORIGINAL_SWAP_BUFFERS.store(swap_trampoline, Ordering::Release);
     ORIGINAL_DELETE_CONTEXT.store(delete_trampoline, Ordering::Release);
     Ok(HookEntry {
-        swap_target: symbols.swap_buffers as usize,
-        delete_target: symbols.delete_context as usize,
         swap_detour,
         delete_detour,
     })
@@ -182,19 +214,13 @@ fn clear_hook_entry(slot: &mut Option<HookEntry>) {
     ORIGINAL_DELETE_CONTEXT.store(std::ptr::null_mut(), Ordering::SeqCst);
     drain_hooks_in_flight();
     *slot = None;
+    WGL_GET_CURRENT_CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
+    WGL_GET_CURRENT_DC.store(std::ptr::null_mut(), Ordering::Release);
 }
 
 fn install_hook_entry(slot: &mut Option<HookEntry>, symbols: &WglSymbols) -> Result<(), Error> {
-    let swap_target = symbols.swap_buffers as usize;
-    let delete_target = symbols.delete_context as usize;
-
-    let reused = slot
-        .as_ref()
-        .is_some_and(|entry| entry.swap_target == swap_target && entry.delete_target == delete_target);
-    if !reused {
-        clear_hook_entry(slot);
-        *slot = Some(build_hook_entry(symbols)?);
-    }
+    clear_hook_entry(slot);
+    *slot = Some(build_hook_entry(symbols)?);
 
     WGL_GET_CURRENT_CONTEXT.store(
         symbols.get_current_context as usize as *mut c_void,
@@ -205,20 +231,11 @@ fn install_hook_entry(slot: &mut Option<HookEntry>, symbols: &WglSymbols) -> Res
         Ordering::Release,
     );
 
-    let commit = |entry: &HookEntry| {
-        let mut tx = Transaction::new();
-        tx.enable(&entry.swap_detour).enable(&entry.delete_detour);
-        unsafe { tx.commit(Threads::All) }
-    };
-
-    let result = commit(slot.as_ref().expect("hook entry initialized"));
-    if matches!(result, Err(detour::Error::TargetModified)) && reused {
-        // Another overlay patched the target while stopped: drop the stale snapshot and rebuild once.
+    let entry = slot.as_ref().expect("hook entry initialized");
+    let mut tx = Transaction::new();
+    tx.enable(&entry.swap_detour).enable(&entry.delete_detour);
+    if let Err(err) = unsafe { tx.commit(Threads::All) } {
         clear_hook_entry(slot);
-        *slot = Some(build_hook_entry(symbols)?);
-        commit(slot.as_ref().expect("hook entry rebuilt"))
-            .map_err(|err| Error::HookInstallFailed(err.to_string()))?;
-    } else if let Err(err) = result {
         return Err(Error::HookInstallFailed(err.to_string()));
     }
 
@@ -232,23 +249,70 @@ pub(crate) fn install() -> Result<(), Error> {
     install_hook_entry(&mut slot, &symbols)
 }
 
+fn shutdown_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = TEST_SHUTDOWN_TIMEOUT_MS
+        .load(Ordering::Acquire)
+        .checked_sub(1)
+    {
+        return Duration::from_millis(ms);
+    }
+    DEFAULT_SHUTDOWN_TIMEOUT
+}
+
+fn has_live_session() -> bool {
+    *lock_shutdown() > 0
+}
+
+pub(crate) fn cleanup_idle_session() -> bool {
+    cleanup_current_thread_session(false);
+    has_live_session()
+}
+
+fn wait_for_render_thread_shutdown() {
+    let live = lock_shutdown();
+    if *live == 0 {
+        return;
+    }
+    if SHUTDOWN_CVAR
+        .wait_timeout_while(live, shutdown_timeout(), |live| *live > 0)
+        .is_err()
+    {
+        SHUTDOWN_LOCK.clear_poison();
+    }
+}
+
 pub(crate) fn stop() -> Result<(), Error> {
-    let slot = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    // If stop() is called on the render thread itself, free its GL/ImGui session now
+    // rather than waiting on SHUTDOWN_CVAR for our own thread.
+    cleanup_current_thread_session(true);
+
+    wait_for_render_thread_shutdown();
+
+    let mut slot = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     ACTIVE_HOOK.clear_poison();
 
     if let Some(entry) = slot.as_ref() {
         let mut tx = Transaction::new();
         tx.disable(&entry.swap_detour).disable(&entry.delete_detour);
         if let Err(err) = unsafe { tx.commit(Threads::All) } {
-            cleanup_current_thread_session();
             return Err(Error::HookRemoveFailed(err.to_string()));
         }
 
         drain_hooks_in_flight();
+        // shortcut: wait 50ms (>1 Windows scheduler quantum even under timeBeginPeriod(1))
+        // for any thread resumed in detour's relay/prologue window before HOOK_IN_FLIGHT++
+        // to enter and finish while trampolines are still valid; user-mode inline unhooking
+        // cannot rule out an OS preemption longer than 50ms without inspecting every thread's PC.
+        std::thread::sleep(Duration::from_millis(50));
+        clear_hook_entry(&mut slot);
+    }
 
-        // shortcut: cross-thread render-thread Condvar teardown with timeout deferred to REN-5
-        // Keep the disabled TypedDetours alive so late callers entering the detour prolog never hit a freed trampoline.
-        cleanup_current_thread_session();
+    if has_live_session() {
+        log::warn!(
+            "timed out waiting for render thread to release OpenGL/ImGui resources; hooks disabled"
+        );
+        return Err(Error::ShutdownTimeout);
     }
 
     Ok(())
@@ -316,25 +380,27 @@ fn clear_tracked_hglrc(hglrc: usize) {
     let _ = TRACKED_HGLRC.compare_exchange(hglrc, 0, Ordering::AcqRel, Ordering::Acquire);
 }
 
-fn cleanup_current_thread_session() {
-    let ctx_epoch = CONTEXT_EPOCH.load(Ordering::Acquire);
-    let generation = state::session_generation();
+fn cleanup_current_thread_session(allow_gl_destroy: bool) {
     let _ = FAILED_INIT.try_with(|f| f.set(None));
     if !RENDER_STATE_INIT.try_with(Cell::get).unwrap_or(false) {
         return;
     }
-    let hglrc = current_hglrc();
     let _ = RENDER_STATE.try_with(|cell| {
         if let Ok(mut slot) = cell.0.try_borrow_mut()
             && let Some(mut rs) = slot.take()
         {
             clear_tracked_hglrc(rs.hglrc);
-            if hglrc != 0
-                && rs.hglrc == hglrc
-                && rs.ctx_epoch == ctx_epoch
-                && rs.generation == generation
-            {
-                rs.session.destroy();
+            if allow_gl_destroy {
+                let generation = state::session_generation();
+                let ctx_epoch = CONTEXT_EPOCH.load(Ordering::Acquire);
+                let hglrc = current_hglrc();
+                if hglrc != 0
+                    && rs.hglrc == hglrc
+                    && rs.ctx_epoch == ctx_epoch
+                    && rs.generation == generation
+                {
+                    rs.session.destroy();
+                }
             }
         }
     });
@@ -395,13 +461,8 @@ fn should_skip_failed_init(
 }
 
 fn on_swap_buffers(hdc: HDC) {
-    match state::lifecycle_state() {
-        state::LifecycleState::Active => {}
-        state::LifecycleState::Stopping => {
-            cleanup_current_thread_session();
-            return;
-        }
-        state::LifecycleState::Idle => return,
+    if state::lifecycle_state() != state::LifecycleState::Active {
+        return;
     }
 
     let Some((hglrc, viewport)) = resolve_active_frame(hdc) else {
@@ -493,7 +554,16 @@ fn init_render_state(
     });
 
     match init_res {
-        Ok(session) => {
+        Ok(mut session) => {
+            let live_guard = LiveSessionGuard::acquire();
+            // Ordered with wait_for_render_thread_shutdown() via SHUTDOWN_LOCK:
+            // if stop() began before we registered, tear down immediately on this GL context.
+            if state::lifecycle_state() != state::LifecycleState::Active {
+                session.destroy();
+                drop(session);
+                drop(live_guard);
+                return None;
+            }
             TRACKED_HGLRC.store(hglrc, Ordering::Release);
             // Capture CONTEXT_EPOCH after FrameSession::new acquires ImGui's thread lease so any
             // bump from a prior owner's wglDeleteContext is already visible.
@@ -505,6 +575,7 @@ fn init_render_state(
                 ctx_epoch,
                 hglrc,
                 session,
+                _live_guard: live_guard,
             }))
         }
         Err(err) => {
@@ -629,6 +700,11 @@ unsafe extern "system" fn wgl_swap_buffers_detour(hdc: HDC) -> BOOL {
     catch_ffi_panic("wglSwapBuffers hook", || {
         on_swap_buffers(hdc);
     });
+    if state::lifecycle_state() == state::LifecycleState::Stopping {
+        catch_ffi_panic("wglSwapBuffers shutdown cleanup", || {
+            cleanup_current_thread_session(true);
+        });
+    }
 
     if original_ptr.is_null() {
         return 0;
@@ -750,9 +826,14 @@ mod tests {
     impl Drop for StopGuard {
         fn drop(&mut self) {
             FORCE_INIT_FAILURE.store(false, Ordering::Release);
+            TEST_SHUTDOWN_TIMEOUT_MS.store(0, Ordering::Release);
             *ON_PRESENTER_INIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let _ = crate::stop();
         }
+    }
+
+    fn set_test_shutdown_timeout(ms: u64) {
+        TEST_SHUTDOWN_TIMEOUT_MS.store(ms + 1, Ordering::Release);
     }
 
     // Tuple fields drop in order: StopGuard runs while IMGUI_TEST_LOCK is still held.
@@ -1293,11 +1374,17 @@ mod tests {
         .expect("install 1");
         assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
 
-        // Stop from another thread so render-thread TLS retains the generation-1 session while unhooked.
-        std::thread::spawn(crate::stop)
+        // Stop from another thread while the render thread is blocked in join() -> hits ShutdownTimeout,
+        // disables hooks, and leaves the generation-1 session in render-thread TLS while unhooked.
+        set_test_shutdown_timeout(30);
+        let stop_res = std::thread::spawn(crate::stop)
             .join()
-            .expect("join stop thread")
-            .expect("cross-thread stop 1");
+            .expect("join stop thread");
+        assert!(
+            matches!(stop_res, Err(Error::ShutdownTimeout)),
+            "expected ShutdownTimeout while render thread is blocked, got {stop_res:?}"
+        );
+        TEST_SHUTDOWN_TIMEOUT_MS.store(0, Ordering::Release);
 
         // Recreate context while wglDeleteContext is unhooked (CONTEXT_EPOCH does not change),
         // then create live host GL objects whose numeric IDs overlap with the old presenter's objects.
@@ -1706,7 +1793,7 @@ mod tests {
                     hglrc: live_hglrc,
                 }));
             });
-            cleanup_current_thread_session();
+            cleanup_current_thread_session(true);
             assert_eq!(
                 TRACKED_HGLRC.load(Ordering::Acquire),
                 live_hglrc,
@@ -1736,7 +1823,7 @@ mod tests {
                     hglrc: live_hglrc,
                 }));
             });
-            cleanup_current_thread_session();
+            cleanup_current_thread_session(true);
             assert_eq!(
                 TRACKED_HGLRC.load(Ordering::Acquire),
                 live_hglrc,
@@ -2003,7 +2090,7 @@ mod tests {
 
     #[test]
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    fn install_rebuilds_on_target_modified_and_clears_trampolines_on_error() {
+    fn install_rolls_back_and_clears_state_on_commit_or_build_failure() {
         let _lock = crate::IMGUI_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2012,7 +2099,8 @@ mod tests {
         unsafe extern "system" fn dummy_swap(_hdc: HDC) -> BOOL {
             #[cfg(target_arch = "x86")]
             std::arch::naked_asm!(
-                ".byte 0x66, 0x90",
+                "nop",
+                "nop",
                 "nop",
                 "nop",
                 "nop",
@@ -2024,7 +2112,8 @@ mod tests {
             );
             #[cfg(target_arch = "x86_64")]
             std::arch::naked_asm!(
-                ".byte 0x66, 0x90",
+                "nop",
+                "nop",
                 "nop",
                 "nop",
                 "nop",
@@ -2043,24 +2132,46 @@ mod tests {
             std::ptr::null_mut()
         }
 
-        // Clear any cached real WGL detours so ORIGINAL_* matches local_slot cleanly.
         {
             let mut active = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
             clear_hook_entry(&mut active);
         }
 
+        // 1) Overlapping prolog targets (offset 0 and offset +1): build succeeds for both, then
+        // tx.commit() fails with TargetModified after patching the first and must roll back the
+        // slot and all global function pointers.
+        let overlapping_target_symbols = WglSymbols {
+            swap_buffers: dummy_swap as WglSwapBuffersFn,
+            get_current_context: dummy_ctx as WglGetCurrentContextFn,
+            get_current_dc: dummy_dc as WglGetCurrentDcFn,
+            delete_context: unsafe {
+                std::mem::transmute::<usize, WglDeleteContextFn>(
+                    (dummy_swap as *const () as usize) + 1,
+                )
+            },
+        };
+        let mut local_slot: Option<HookEntry> = None;
+        let err = install_hook_entry(&mut local_slot, &overlapping_target_symbols)
+            .expect_err("overlapping hook targets must fail tx.commit()");
+        assert!(matches!(err, Error::HookInstallFailed(_)));
+        assert!(local_slot.is_none(), "failed commit must drop HookEntry");
+        assert!(ORIGINAL_SWAP_BUFFERS.load(Ordering::Acquire).is_null());
+        assert!(ORIGINAL_DELETE_CONTEXT.load(Ordering::Acquire).is_null());
+        assert!(WGL_GET_CURRENT_CONTEXT.load(Ordering::Acquire).is_null());
+        assert!(WGL_GET_CURRENT_DC.load(Ordering::Acquire).is_null());
+        assert_eq!(unsafe { dummy_swap(std::ptr::null_mut()) }, 42);
+
+        // 2) Install cleanly, then verify clear_hook_entry drains HOOK_IN_FLIGHT after nulling
+        // trampolines and that a failing build leaves no dangling pointers behind.
         let symbols = WglSymbols {
             swap_buffers: dummy_swap as WglSwapBuffersFn,
             get_current_context: dummy_ctx as WglGetCurrentContextFn,
             get_current_dc: dummy_dc as WglGetCurrentDcFn,
             delete_context: dummy_delete as WglDeleteContextFn,
         };
-
-        let mut local_slot: Option<HookEntry> = None;
-        install_hook_entry(&mut local_slot, &symbols).expect("initial dummy install");
+        install_hook_entry(&mut local_slot, &symbols).expect("valid dummy install");
         assert_eq!(unsafe { dummy_swap(std::ptr::null_mut()) }, 42);
 
-        // Disable while keeping local_slot cached (same state as stop()).
         {
             let entry = local_slot.as_ref().unwrap();
             let mut tx = Transaction::new();
@@ -2068,17 +2179,6 @@ mod tests {
             unsafe { tx.commit(Threads::All) }.expect("disable dummy detours");
         }
 
-        // Simulate a third-party overlay modifying the target prolog (0x66 0x90 -> 0x90 0x90).
-        let target_addr = dummy_swap as *const () as *mut u8;
-        let orig_byte = unsafe { patch_first_byte(target_addr, 0x90) };
-        let _restore = RestoreByte {
-            addr: target_addr,
-            orig: orig_byte,
-        };
-        assert_ne!(orig_byte, 0x90);
-
-        // Hold an in-flight detour guard on another thread: rebuild must wait for it to drain
-        // before freeing the old trampolines.
         let in_flight_entered = Arc::new(AtomicBool::new(false));
         let in_flight_released = Arc::new(AtomicBool::new(false));
         let entered_bg = Arc::clone(&in_flight_entered);
@@ -2086,7 +2186,6 @@ mod tests {
         let late_caller = std::thread::spawn(move || {
             let _guard = InFlightGuard::enter(&HOOK_IN_FLIGHT);
             entered_bg.store(true, Ordering::Release);
-            // Wait until clear_hook_entry has nulled ORIGINAL_SWAP_BUFFERS before releasing.
             wait_until(
                 || ORIGINAL_SWAP_BUFFERS.load(Ordering::Acquire).is_null(),
                 "clear_hook_entry to null ORIGINAL_SWAP_BUFFERS",
@@ -2098,23 +2197,6 @@ mod tests {
             "late caller to enter HOOK_IN_FLIGHT",
         );
 
-        // Reinstall must hit TargetModified, drain HOOK_IN_FLIGHT, rebuild cleanly, and remain callable.
-        install_hook_entry(&mut local_slot, &symbols)
-            .expect("reinstall must recover from TargetModified");
-        late_caller.join().expect("join late caller");
-        assert!(in_flight_released.load(Ordering::Acquire));
-        assert_eq!(unsafe { dummy_swap(std::ptr::null_mut()) }, 42);
-        assert!(!ORIGINAL_SWAP_BUFFERS.load(Ordering::Acquire).is_null());
-        assert!(!ORIGINAL_DELETE_CONTEXT.load(Ordering::Acquire).is_null());
-
-        // Disable again, then trigger a failing rebuild with a non-executable delete target:
-        // stale trampolines must be nulled rather than left dangling.
-        {
-            let entry = local_slot.as_ref().unwrap();
-            let mut tx = Transaction::new();
-            tx.disable(&entry.swap_detour).disable(&entry.delete_detour);
-            unsafe { tx.commit(Threads::All) }.expect("disable rebuilt detours");
-        }
         let non_exec = [0x90u8; 16];
         let bad_symbols = WglSymbols {
             swap_buffers: dummy_swap as WglSwapBuffersFn,
@@ -2125,17 +2207,15 @@ mod tests {
             },
         };
         let err = install_hook_entry(&mut local_slot, &bad_symbols)
-            .expect_err("non-executable target must fail rebuild");
+            .expect_err("non-executable target must fail build");
+        late_caller.join().expect("join late caller");
+        assert!(in_flight_released.load(Ordering::Acquire));
         assert!(matches!(err, Error::HookInstallFailed(_)));
         assert!(local_slot.is_none());
-        assert!(
-            ORIGINAL_SWAP_BUFFERS.load(Ordering::Acquire).is_null(),
-            "failed rebuild must not leave a dangling ORIGINAL_SWAP_BUFFERS pointer"
-        );
-        assert!(
-            ORIGINAL_DELETE_CONTEXT.load(Ordering::Acquire).is_null(),
-            "failed rebuild must not leave a dangling ORIGINAL_DELETE_CONTEXT pointer"
-        );
+        assert!(ORIGINAL_SWAP_BUFFERS.load(Ordering::Acquire).is_null());
+        assert!(ORIGINAL_DELETE_CONTEXT.load(Ordering::Acquire).is_null());
+        assert!(WGL_GET_CURRENT_CONTEXT.load(Ordering::Acquire).is_null());
+        assert!(WGL_GET_CURRENT_DC.load(Ordering::Acquire).is_null());
     }
 
     #[test]
@@ -2183,7 +2263,6 @@ mod tests {
             let mut tx = Transaction::new();
             tx.disable(&entry.delete_detour).enable(&dummy_detour);
             unsafe { tx.commit(Threads::All) }.expect("swap delete detour to dummy target");
-            entry.delete_target = dummy_delete as *const () as usize;
             entry.delete_detour = dummy_detour;
         }
 
@@ -2641,5 +2720,489 @@ mod tests {
         crate::stop().expect("stop hook");
         drop(gl_a);
         drop(wnd_a);
+    }
+
+    struct ThreadStopGuard {
+        flags: Vec<Arc<AtomicBool>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ThreadStopGuard {
+        fn new(flags: Vec<Arc<AtomicBool>>, handle: std::thread::JoinHandle<()>) -> Self {
+            Self {
+                flags,
+                handle: Some(handle),
+            }
+        }
+
+        fn join(mut self) {
+            for flag in &self.flags {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("join test render thread");
+            }
+        }
+    }
+
+    impl Drop for ThreadStopGuard {
+        fn drop(&mut self) {
+            for flag in &self.flags {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn cross_thread_stop_frees_resources_on_render_thread_and_allows_handoff() {
+        let _guard = test_guard();
+        let spy = SwapBuffersSpy::install();
+
+        let pause_render_a = Arc::new(AtomicBool::new(false));
+        let pause_render_a_bg = Arc::clone(&pause_render_a);
+        let a_paused = Arc::new(AtomicBool::new(false));
+        let a_paused_bg = Arc::clone(&a_paused);
+        let stop_render_a = Arc::new(AtomicBool::new(false));
+        let stop_render_a_bg = Arc::clone(&stop_render_a);
+        let a_swaps = Arc::new(AtomicUsize::new(0));
+        let a_swaps_bg = Arc::clone(&a_swaps);
+        let a_cleared_after_stop = Arc::new(AtomicBool::new(false));
+        let a_cleared_bg = Arc::clone(&a_cleared_after_stop);
+        let check_a_cleared = Arc::new(AtomicBool::new(false));
+        let check_a_bg = Arc::clone(&check_a_cleared);
+
+        let thread_a = ThreadStopGuard::new(
+            vec![Arc::clone(&pause_render_a), Arc::clone(&stop_render_a)],
+            std::thread::spawn(move || {
+                let wnd = TestGlContext::new(320, 240);
+                let gl = load_gl_context().expect("load GL A");
+                let wgl_swap_buffers = wgl_swap_buffers_fn();
+                while !pause_render_a_bg.load(Ordering::Acquire) {
+                    clear_default_framebuffer(&gl, 320, 240);
+                    assert_ne!(unsafe { wgl_swap_buffers(wnd.hdc) }, 0);
+                    assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
+                    a_swaps_bg.fetch_add(1, Ordering::AcqRel);
+                    if check_a_bg.load(Ordering::Acquire) {
+                        let is_none = RENDER_STATE.with(|cell| cell.0.borrow().is_none());
+                        a_cleared_bg.store(is_none, Ordering::Release);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                a_paused_bg.store(true, Ordering::Release);
+                wait_until(|| stop_render_a_bg.load(Ordering::Acquire), "thread A exit");
+                drop(gl);
+                drop(wnd);
+            }),
+        );
+
+        wait_until(|| a_swaps.load(Ordering::Acquire) >= 2, "thread A swaps");
+
+        let cb1_calls = Arc::new(AtomicUsize::new(0));
+        let cb1_counter = Arc::clone(&cb1_calls);
+        crate::install(move |ctx| {
+            cb1_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install 1");
+
+        wait_until(|| cb1_calls.load(Ordering::Acquire) >= 3, "cb1 frames");
+        assert!(has_live_session());
+
+        // Cross-thread stop must destroy GL/ImGui on thread A, disable hooks, and clear ACTIVE_HOOK.
+        crate::stop().expect("cross-thread stop");
+        assert!(!crate::is_installed());
+        assert!(state::lifecycle_state() == state::LifecycleState::Idle);
+        assert!(ACTIVE_HOOK.lock().unwrap().is_none());
+        assert_eq!(HOOK_IN_FLIGHT.load(Ordering::Acquire), 0);
+        assert!(!has_live_session());
+
+        // Thread A continues presenting cleanly with RENDER_STATE already freed and callback stopped.
+        let cb1_at_stop = cb1_calls.load(Ordering::Acquire);
+        let swaps_at_stop = a_swaps.load(Ordering::Acquire);
+        check_a_cleared.store(true, Ordering::Release);
+        wait_until(
+            || a_swaps.load(Ordering::Acquire) >= swaps_at_stop + 4,
+            "post-stop swaps on thread A",
+        );
+        assert!(
+            a_cleared_after_stop.load(Ordering::Acquire),
+            "render thread A must have destroyed its RenderState during stop()"
+        );
+        assert_eq!(cb1_calls.load(Ordering::Acquire), cb1_at_stop);
+
+        // Pause thread A's loop while keeping thread A ALIVE (and its GL context intact),
+        // then reinstall and render on main thread to prove thread A released ImGui's thread lease during stop().
+        pause_render_a.store(true, Ordering::Release);
+        wait_until(|| a_paused.load(Ordering::Acquire), "thread A paused");
+
+        let wnd_b = TestGlContext::new(320, 240);
+        let gl_b = load_gl_context().expect("load GL B");
+        let cb2_calls = Arc::new(AtomicUsize::new(0));
+        let cb2_counter = Arc::clone(&cb2_calls);
+        crate::install(move |ctx| {
+            cb2_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(0, 255, 0, 255));
+        })
+        .expect("reinstall 2");
+
+        let drawn_b = spy.watch_pixel(240, 60, 50, is_green);
+        clear_default_framebuffer(&gl_b, 320, 240);
+        assert_ne!(spy.call_wgl_swap(wnd_b.hdc), 0);
+        assert!(drawn_b.load(Ordering::Acquire));
+        assert_eq!(cb2_calls.load(Ordering::Acquire), 1);
+
+        crate::stop().expect("stop 2");
+        thread_a.join();
+        drop(gl_b);
+        drop(wnd_b);
+    }
+
+    #[test]
+    fn shutdown_timeout_disables_hooks_drops_callback_and_recovers_on_reinstall() {
+        let _guard = test_guard();
+        let spy = SwapBuffersSpy::install();
+        set_test_shutdown_timeout(40);
+
+        let cb1_dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let flag = DropFlag(Arc::clone(&cb1_dropped));
+        let cb1_calls = Arc::new(AtomicUsize::new(0));
+        let cb1_counter = Arc::clone(&cb1_calls);
+
+        crate::install(move |ctx| {
+            let _ = &flag;
+            cb1_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install 1");
+
+        let a_rendered = Arc::new(AtomicBool::new(false));
+        let a_resume = Arc::new(AtomicBool::new(false));
+        let a_resumed_done = Arc::new(AtomicBool::new(false));
+        let a_exit = Arc::new(AtomicBool::new(false));
+        let a_rendered_bg = Arc::clone(&a_rendered);
+        let a_resume_bg = Arc::clone(&a_resume);
+        let a_resumed_done_bg = Arc::clone(&a_resumed_done);
+        let a_exit_bg = Arc::clone(&a_exit);
+
+        let thread_a = std::thread::spawn(move || {
+            let wnd = TestGlContext::new(320, 240);
+            let gl = load_gl_context().expect("load GL A");
+            let wgl_swap_buffers = wgl_swap_buffers_fn();
+
+            clear_default_framebuffer(&gl, 320, 240);
+            assert_ne!(unsafe { wgl_swap_buffers(wnd.hdc) }, 0);
+            a_rendered_bg.store(true, Ordering::Release);
+
+            // Pause without presenting frames (simulates minimized / stopped window).
+            wait_until(|| a_resume_bg.load(Ordering::Acquire), "thread A resume");
+            clear_default_framebuffer(&gl, 320, 240);
+            assert_ne!(unsafe { wgl_swap_buffers(wnd.hdc) }, 0);
+            a_resumed_done_bg.store(true, Ordering::Release);
+
+            wait_until(|| a_exit_bg.load(Ordering::Acquire), "thread A exit");
+            drop(gl);
+            drop(wnd);
+        });
+        let thread_a_guard = ThreadStopGuard::new(
+            vec![Arc::clone(&a_resume), Arc::clone(&a_exit)],
+            thread_a,
+        );
+
+        wait_until(|| a_rendered.load(Ordering::Acquire), "thread A initial frame");
+        assert_eq!(cb1_calls.load(Ordering::Acquire), 1);
+
+        // Stop must time out rather than deadlock, still unhook, drop callback, and return to Idle.
+        let err = crate::stop().expect_err("stop must time out when render thread stops presenting");
+        assert!(matches!(err, Error::ShutdownTimeout), "unexpected error: {err:?}");
+        assert!(cb1_dropped.load(Ordering::Acquire), "callback must be dropped on timeout");
+        assert!(!crate::is_installed());
+        assert!(state::lifecycle_state() == state::LifecycleState::Idle);
+        assert!(ACTIVE_HOOK.lock().unwrap().is_none());
+        assert_eq!(HOOK_IN_FLIGHT.load(Ordering::Acquire), 0);
+
+        // Repeated stop while thread A still holds unfreed resources must stay ShutdownTimeout
+        // so callers never falsely treat it as safe for FreeLibrary.
+        let repeat_err = crate::stop().expect_err("repeated stop while session still live");
+        assert!(
+            matches!(repeat_err, Error::ShutdownTimeout),
+            "unexpected repeated stop error: {repeat_err:?}"
+        );
+
+        // Reinstall + stop while thread A is still paused must also report ShutdownTimeout.
+        crate::install(|_ctx| {}).expect("reinstall 2");
+        let reinstall_stop_err =
+            crate::stop().expect_err("stop while prior-generation session still live");
+        assert!(
+            matches!(reinstall_stop_err, Error::ShutdownTimeout),
+            "unexpected reinstall stop error: {reinstall_stop_err:?}"
+        );
+
+        // Reinstall again and let thread A resume: it must drop stale gen-1 state and render cleanly.
+        let cb3_calls = Arc::new(AtomicUsize::new(0));
+        let cb3_counter = Arc::clone(&cb3_calls);
+        crate::install(move |ctx| {
+            cb3_counter.fetch_add(1, Ordering::AcqRel);
+            ctx.canvas()
+                .rect_filled([20.0, 20.0], [100.0, 80.0], Color::rgba8(0, 255, 0, 255));
+        })
+        .expect("reinstall 3");
+
+        let drawn = spy.watch_pixel(240, 60, 50, is_green);
+        a_resume.store(true, Ordering::Release);
+        wait_until(
+            || a_resumed_done.load(Ordering::Acquire),
+            "thread A resumed swap complete",
+        );
+        assert_eq!(cb3_calls.load(Ordering::Acquire), 1);
+        assert!(drawn.load(Ordering::Acquire));
+
+        // Time out while thread A is parked on its gen-3 session, then let thread A exit while Idle:
+        // a repeated stop() must now return Ok(()) once the session is finally released.
+        assert!(matches!(crate::stop(), Err(Error::ShutdownTimeout)));
+        assert!(has_live_session());
+        thread_a_guard.join();
+        assert!(!has_live_session());
+        crate::stop().expect("repeated stop must succeed once stalled render thread exits");
+    }
+
+    #[test]
+    fn render_thread_stop_cleans_up_own_session_after_shutdown_timeout() {
+        let _guard = test_guard();
+        let mut wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        crate::install(|ctx| {
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [50.0, 50.0], Color::rgba8(255, 0, 0, 255));
+        })
+        .expect("install OpenGL hook");
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert!(has_live_session());
+
+        // Cross-thread stop times out while main (render) thread is blocked in join().
+        set_test_shutdown_timeout(30);
+        let stop_res = std::thread::spawn(crate::stop)
+            .join()
+            .expect("join stop thread");
+        assert!(matches!(stop_res, Err(Error::ShutdownTimeout)));
+        assert!(state::lifecycle_state() == state::LifecycleState::Idle);
+        assert!(has_live_session());
+
+        // Recreate context while unhooked, allocate host GL objects, simulate recycled HGLRC,
+        // and keep WGL_GET_CURRENT_CONTEXT populated so idle cleanup must skip GL teardown explicitly.
+        wnd.recreate_context();
+        let gl = load_gl_context().expect("load recreated GL");
+        let (host_buf1, host_buf2, host_tex) = unsafe {
+            let b1 = gl.create_buffer().expect("host buf 1");
+            let b2 = gl.create_buffer().expect("host buf 2");
+            let tex = gl.create_texture().expect("host tex");
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(b1));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(b2));
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            (b1, b2, tex)
+        };
+        RENDER_STATE.with(|cell| {
+            let mut slot = cell.0.borrow_mut();
+            slot.as_mut()
+                .expect("expected stale RenderState")
+                .hglrc = wnd.hglrc as usize;
+        });
+        let wgl_ctx = resolve_wgl_symbols()
+            .expect("resolve WGL symbols")
+            .get_current_context as usize as *mut c_void;
+        WGL_GET_CURRENT_CONTEXT.store(wgl_ctx, Ordering::Release);
+
+        // Calling stop() on the render thread itself while Idle must drop its stale session
+        // without touching the recycled context's GL objects, and return Ok(()).
+        let idle_stop = crate::stop();
+        WGL_GET_CURRENT_CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
+        idle_stop.expect("render-thread stop after ShutdownTimeout must clean up and succeed");
+        RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_none()));
+        assert!(!has_live_session());
+
+        unsafe {
+            assert!(gl.is_buffer(host_buf1), "host buffer 1 must survive idle stop cleanup");
+            assert!(gl.is_buffer(host_buf2), "host buffer 2 must survive idle stop cleanup");
+            assert!(gl.is_texture(host_tex), "host texture must survive idle stop cleanup");
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.delete_buffer(host_buf1);
+            gl.delete_buffer(host_buf2);
+            gl.delete_texture(host_tex);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        }
+        drop(gl);
+        drop(wnd);
+    }
+
+    #[test]
+    fn concurrent_install_and_stop_calls_are_serialized_without_duplicates() {
+        let _guard = test_guard();
+        let stop_render = Arc::new(AtomicBool::new(false));
+        let stop_render_bg = Arc::clone(&stop_render);
+        let swaps = Arc::new(AtomicUsize::new(0));
+        let swaps_bg = Arc::clone(&swaps);
+
+        let render_thread = ThreadStopGuard::new(
+            vec![Arc::clone(&stop_render)],
+            std::thread::spawn(move || {
+                let wnd = TestGlContext::new(320, 240);
+                let wgl_swap_buffers = wgl_swap_buffers_fn();
+                while !stop_render_bg.load(Ordering::Acquire) {
+                    assert_ne!(unsafe { wgl_swap_buffers(wnd.hdc) }, 0);
+                    swaps_bg.fetch_add(1, Ordering::AcqRel);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }),
+        );
+
+        wait_until(|| swaps.load(Ordering::Acquire) >= 2, "render thread swaps");
+
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let total_cb_calls = Arc::new(AtomicUsize::new(0));
+        let mut installers = Vec::new();
+        for _ in 0..6 {
+            let b = Arc::clone(&barrier);
+            let calls = Arc::clone(&total_cb_calls);
+            installers.push(std::thread::spawn(move || {
+                b.wait();
+                crate::install(move |_ctx| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                })
+            }));
+        }
+
+        let results: Vec<_> = installers.into_iter().map(|h| h.join().unwrap()).collect();
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        let already_count = results
+            .iter()
+            .filter(|r| matches!(r, Err(Error::AlreadyInstalled)))
+            .count();
+        assert_eq!(ok_count, 1, "exactly one concurrent install must succeed");
+        assert_eq!(already_count, 5, "all other concurrent installs must get AlreadyInstalled");
+        assert!(crate::is_installed());
+
+        wait_until(|| total_cb_calls.load(Ordering::Acquire) >= 3, "callback invocations");
+
+        let stop_barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut stoppers = Vec::new();
+        for _ in 0..6 {
+            let b = Arc::clone(&stop_barrier);
+            stoppers.push(std::thread::spawn(move || {
+                b.wait();
+                crate::stop()
+            }));
+        }
+        for h in stoppers {
+            h.join().unwrap().expect("concurrent stop must succeed");
+        }
+        assert!(!crate::is_installed());
+        assert!(ACTIVE_HOOK.lock().unwrap().is_none());
+        assert_eq!(HOOK_IN_FLIGHT.load(Ordering::Acquire), 0);
+
+        render_thread.join();
+    }
+
+    #[test]
+    fn stop_racing_presenter_init_destroys_session_before_returning() {
+        let _guard = test_guard();
+        let wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let cb_counter = Arc::clone(&cb_calls);
+        crate::install(move |_ctx| {
+            cb_counter.fetch_add(1, Ordering::AcqRel);
+        })
+        .expect("install OpenGL hook");
+
+        let in_init = Arc::new(AtomicBool::new(false));
+        let in_init_hook = Arc::clone(&in_init);
+        *ON_PRESENTER_INIT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            in_init_hook.store(true, Ordering::Release);
+            // Wait until the external stop() transitions STATE to Stopping before finishing init.
+            wait_until(
+                || state::lifecycle_state() == state::LifecycleState::Stopping,
+                "stop() to enter Stopping during presenter init",
+            );
+        }));
+
+        let in_init_bg = Arc::clone(&in_init);
+        let stopper = std::thread::spawn(move || {
+            wait_until(|| in_init_bg.load(Ordering::Acquire), "render thread inside init");
+            crate::stop()
+        });
+
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        stopper
+            .join()
+            .expect("join stopper")
+            .expect("stop racing presenter init must succeed cleanly");
+
+        assert_eq!(cb_calls.load(Ordering::Acquire), 0, "callback must not run once Stopping");
+        RENDER_STATE.with(|cell| {
+            assert!(
+                cell.0.borrow().is_none(),
+                "mid-init RenderState must be destroyed on the render thread"
+            );
+        });
+        assert!(!has_live_session());
+        assert!(ACTIVE_HOOK.lock().unwrap().is_none());
+        drop(wnd);
+    }
+
+    #[test]
+    fn callback_panic_during_stop_still_destroys_session_and_wakes_stopper() {
+        let _guard = test_guard();
+        let wnd = TestGlContext::new(320, 240);
+        let spy = SwapBuffersSpy::install();
+
+        let in_cb = Arc::new(AtomicBool::new(false));
+        let in_cb_flag = Arc::clone(&in_cb);
+        crate::install(move |_ctx| {
+            in_cb_flag.store(true, Ordering::Release);
+            wait_until(
+                || state::lifecycle_state() == state::LifecycleState::Stopping,
+                "stop() to enter Stopping during callback",
+            );
+            panic!("simulated callback panic while Stopping");
+        })
+        .expect("install OpenGL hook");
+
+        let in_cb_bg = Arc::clone(&in_cb);
+        let stopper = std::thread::spawn(move || {
+            wait_until(|| in_cb_bg.load(Ordering::Acquire), "render thread inside callback");
+            crate::stop()
+        });
+
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(spy.calls(), 1);
+        stopper
+            .join()
+            .expect("join stopper")
+            .expect("stop must wake and succeed even when in-flight callback panics");
+
+        RENDER_STATE.with(|cell| {
+            assert!(
+                cell.0.borrow().is_none(),
+                "session must be destroyed on render thread after callback panic during Stopping"
+            );
+        });
+        assert!(!has_live_session());
+        assert!(ACTIVE_HOOK.lock().unwrap().is_none());
+        drop(wnd);
     }
 }

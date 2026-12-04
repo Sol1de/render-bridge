@@ -122,7 +122,11 @@ pub(crate) fn stop() -> Result<(), Error> {
     CONTROL_LOCK.clear_poison();
 
     if STATE.load(Ordering::Acquire) == STATE_IDLE {
-        return Ok(());
+        return if crate::backend::cleanup_idle_session() {
+            Err(Error::ShutdownTimeout)
+        } else {
+            Ok(())
+        };
     }
 
     STATE.store(STATE_STOPPING, Ordering::Release);
@@ -134,7 +138,7 @@ pub(crate) fn stop() -> Result<(), Error> {
         slot.take()
     };
     let drop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(old_callback)));
-    if backend_res.is_ok() {
+    if !matches!(backend_res, Err(Error::HookRemoveFailed(_))) {
         STATE.store(STATE_IDLE, Ordering::Release);
     }
     drop(guard);

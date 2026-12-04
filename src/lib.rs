@@ -39,7 +39,14 @@ where
 
 /// Requests shutdown, frees GPU resources on the graphics thread,
 /// removes all hooks (presentation + WndProc), and waits for in-flight
-/// calls to finish so the DLL can safely be unloaded.
+/// calls to finish.
+///
+/// Only unload the DLL (`FreeLibrary`) when this returns `Ok(())`:
+/// on [`Error::HookRemoveFailed`] hooks remain active and unloading will crash the host,
+/// and on [`Error::ShutdownTimeout`] hooks are disabled but GPU/ImGui resources remain
+/// unfreed on the stalled render thread. After [`Error::ShutdownTimeout`], retrying `stop()`
+/// from another thread stays [`Error::ShutdownTimeout`] until the render thread exits,
+/// calls `stop()` itself, or a fresh `install(|_| {})` + `stop()` catches a resumed frame.
 /// Must not be called from inside the render callback.
 pub fn stop() -> Result<(), Error> {
     state::stop()

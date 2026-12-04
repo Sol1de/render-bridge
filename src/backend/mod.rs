@@ -145,6 +145,17 @@ pub(crate) fn stop() -> Result<(), crate::Error> {
     }
 }
 
+pub(crate) fn cleanup_idle_session() -> bool {
+    #[cfg(feature = "opengl")]
+    {
+        opengl::hook::cleanup_idle_session()
+    }
+    #[cfg(not(feature = "opengl"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
