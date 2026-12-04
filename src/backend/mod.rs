@@ -3,6 +3,9 @@ pub(crate) mod opengl;
 
 use std::time::Instant;
 
+use dear_imgui_rs::BackendFlags;
+
+use crate::input::{FrameOutcome, ImGuiInputEvent, apply_imgui_events, read_ui_cursor};
 use crate::{FrameContext, KeyEvent};
 
 const MIN_DELTA_TIME: f32 = 1e-5;
@@ -27,6 +30,7 @@ pub(crate) struct FrameSession<P: Presenter> {
     presenter: P,
     imgui: dear_imgui_rs::Context,
     last_frame: Option<Instant>,
+    was_menu_open: bool,
     destroyed: bool,
 }
 
@@ -39,10 +43,16 @@ impl<P: Presenter> FrameSession<P> {
         let _ = imgui.set_ini_filename(None::<&str>);
         let _ = imgui.set_log_filename(None::<&str>);
         let presenter = init_presenter(&mut imgui)?;
+        {
+            let io = imgui.io_mut();
+            let flags = io.backend_flags() | BackendFlags::HAS_MOUSE_CURSORS;
+            io.set_backend_flags(flags);
+        }
         Ok(Self {
             presenter,
             imgui,
             last_frame: None,
+            was_menu_open: false,
             destroyed: false,
         })
     }
@@ -58,6 +68,20 @@ impl<P: Presenter> FrameSession<P> {
     where
         F: FnOnce(&mut FrameContext<'_>),
     {
+        self.render_frame_with_input(viewport, key_events, &[], build)
+            .map(|outcome| outcome.menu_opened)
+    }
+
+    pub(crate) fn render_frame_with_input<F>(
+        &mut self,
+        viewport: [f32; 2],
+        key_events: &[KeyEvent],
+        imgui_events: &[ImGuiInputEvent],
+        build: F,
+    ) -> Result<FrameOutcome, String>
+    where
+        F: FnOnce(&mut FrameContext<'_>),
+    {
         if self.destroyed {
             return Err("frame session already destroyed".into());
         }
@@ -66,7 +90,7 @@ impl<P: Presenter> FrameSession<P> {
             || viewport[0] <= 0.0
             || viewport[1] <= 0.0
         {
-            return Ok(false);
+            return Ok(FrameOutcome::default());
         }
 
         let dt = compute_delta_time(&mut self.last_frame, Instant::now());
@@ -75,9 +99,10 @@ impl<P: Presenter> FrameSession<P> {
             io.set_display_size(viewport);
             io.set_display_framebuffer_scale([1.0, 1.0]);
             io.set_delta_time(dt);
+            apply_imgui_events(io, imgui_events);
         }
 
-        let menu_opened = {
+        let outcome = {
             struct FrameGuard<'a>(&'a mut dear_imgui_rs::Context);
             impl Drop for FrameGuard<'_> {
                 fn drop(&mut self) {
@@ -86,17 +111,32 @@ impl<P: Presenter> FrameSession<P> {
             }
 
             let guard = FrameGuard(&mut self.imgui);
-            let menu_opened = {
+            let (menu_opened, cursor) = {
                 let ui = guard.0.frame();
                 let mut frame = FrameContext::new(viewport, dt, key_events, ui);
                 build(&mut frame);
-                frame.menu_opened()
+                let opened = frame.menu_opened();
+                let cursor = read_ui_cursor(frame.canvas().ui);
+                (opened, cursor)
             };
             self.presenter.render(guard.0)?;
-            menu_opened
+            let want_capture_keyboard = menu_opened && guard.0.io().want_capture_keyboard();
+            FrameOutcome {
+                menu_opened,
+                want_capture_keyboard,
+                cursor,
+            }
         };
 
-        Ok(menu_opened)
+        if self.was_menu_open && !outcome.menu_opened {
+            let io = self.imgui.io_mut();
+            io.clear_events_queue();
+            io.clear_input_keys();
+            io.clear_input_mouse();
+        }
+        self.was_menu_open = outcome.menu_opened;
+
+        Ok(outcome)
     }
 
     pub(crate) fn destroy(&mut self) {

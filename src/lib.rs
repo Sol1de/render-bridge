@@ -4,6 +4,7 @@ compile_error!("render-bridge only supports Windows");
 mod backend;
 mod canvas;
 mod frame;
+mod input;
 mod state;
 
 pub use dear_imgui_rs as imgui;

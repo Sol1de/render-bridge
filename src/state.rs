@@ -51,6 +51,27 @@ pub(crate) fn is_installed() -> bool {
     STATE.load(Ordering::Acquire) == STATE_ACTIVE
 }
 
+fn log_panic(context: &str, payload: Box<dyn std::any::Any + Send>) {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        log::error!("panic caught in {context}: {msg}");
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        log::error!("panic caught in {context}: {msg}");
+    } else {
+        log::error!("panic caught in {context}");
+    }
+}
+
+pub(crate) fn catch_ffi_panic(context: &str, f: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        && let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            log_panic(context, payload);
+        }))
+    {
+        // Never allow a double-panic or panicking payload Drop to unwind across extern "system".
+        std::mem::forget(nested);
+    }
+}
+
 #[cfg(feature = "opengl")]
 pub(crate) fn lifecycle_state() -> LifecycleState {
     match STATE.load(Ordering::Acquire) {
@@ -96,6 +117,7 @@ where
         return Err(Error::AlreadyInstalled);
     }
 
+    crate::input::reset_state();
     crate::backend::install()?;
 
     {
@@ -130,7 +152,15 @@ pub(crate) fn stop() -> Result<(), Error> {
     }
 
     STATE.store(STATE_STOPPING, Ordering::Release);
+    let input_res = crate::input::uninstall();
     let backend_res = crate::backend::stop();
+    let stop_res = match (input_res, backend_res) {
+        (Err(err @ Error::HookRemoveFailed(_)), _) | (_, Err(err @ Error::HookRemoveFailed(_))) => {
+            Err(err)
+        }
+        (Err(err), _) | (_, Err(err)) => Err(err),
+        (Ok(()), Ok(())) => Ok(()),
+    };
 
     let old_callback = {
         let mut slot = CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,14 +168,14 @@ pub(crate) fn stop() -> Result<(), Error> {
         slot.take()
     };
     let drop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(old_callback)));
-    if !matches!(backend_res, Err(Error::HookRemoveFailed(_))) {
+    if !matches!(stop_res, Err(Error::HookRemoveFailed(_))) {
         STATE.store(STATE_IDLE, Ordering::Release);
     }
     drop(guard);
     if let Err(payload) = drop_result {
         std::panic::resume_unwind(payload);
     }
-    backend_res
+    stop_res
 }
 
 #[cfg(test)]

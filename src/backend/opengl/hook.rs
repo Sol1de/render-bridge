@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
@@ -95,6 +94,7 @@ struct RenderState {
     generation: u64,
     ctx_epoch: u64,
     hglrc: usize,
+    pending_input: crate::input::PendingInput,
     // Drop `session` before `_live_guard` so stop() wakes only after GL/ImGui teardown finishes.
     session: FrameSession<OpenGlPresenter>,
     _live_guard: LiveSessionGuard,
@@ -406,26 +406,26 @@ fn cleanup_current_thread_session(allow_gl_destroy: bool) {
     });
 }
 
-fn resolve_active_frame(hdc: HDC) -> Option<(usize, [f32; 2])> {
+fn resolve_active_frame(hdc: HDC) -> Option<(usize, HWND, [f32; 2])> {
     let hglrc = current_hglrc();
     if hglrc == 0 {
         return None;
     }
 
-    let hwnd = unsafe { WindowFromDC(hdc) } as usize;
-    if hwnd == 0 {
+    let hwnd = unsafe { WindowFromDC(hdc) };
+    if hwnd.is_null() {
         return None;
     }
 
     let current_dc = current_hdc();
     if current_dc.is_null()
-        || (current_dc != hdc && unsafe { WindowFromDC(current_dc) } as usize != hwnd)
+        || (current_dc != hdc && unsafe { WindowFromDC(current_dc) } != hwnd)
     {
         return None;
     }
 
-    let viewport = client_viewport(hwnd as HWND)?;
-    Some((hglrc, viewport))
+    let viewport = client_viewport(hwnd)?;
+    Some((hglrc, hwnd, viewport))
 }
 
 fn should_skip_failed_init(
@@ -465,7 +465,7 @@ fn on_swap_buffers(hdc: HDC) {
         return;
     }
 
-    let Some((hglrc, viewport)) = resolve_active_frame(hdc) else {
+    let Some((hglrc, hwnd, viewport)) = resolve_active_frame(hdc) else {
         return;
     };
 
@@ -514,17 +514,25 @@ fn on_swap_buffers(hdc: HDC) {
             *slot = init_render_state(generation, retry_epoch, hglrc, released_session);
         }
 
-        let Some(render_state) = slot.as_mut() else {
+        let Some(render_state) = slot.as_deref_mut() else {
             return;
         };
 
+        crate::input::attach_window(hwnd);
+        crate::input::take_pending(&mut render_state.pending_input);
+
         let result = state::with_callback(|callback| {
-            render_state
-                .session
-                .render_frame(viewport, &[], |ctx| callback(ctx))
+            render_state.session.render_frame_with_input(
+                viewport,
+                &render_state.pending_input.key_events,
+                &render_state.pending_input.imgui_events,
+                |ctx| callback(ctx),
+            )
         });
-        if let Some(Err(err)) = result {
-            log::error!("OpenGL frame render failed: {err}");
+        match result {
+            Some(Ok(outcome)) => crate::input::update_frame_state(outcome),
+            Some(Err(err)) => log::error!("OpenGL frame render failed: {err}"),
+            None => {}
         }
     });
 }
@@ -574,6 +582,7 @@ fn init_render_state(
                 generation,
                 ctx_epoch,
                 hglrc,
+                pending_input: crate::input::PendingInput::default(),
                 session,
                 _live_guard: live_guard,
             }))
@@ -609,27 +618,6 @@ fn init_render_state(
             let _ = FAILED_INIT.try_with(|f| f.set(Some(failed)));
             None
         }
-    }
-}
-
-fn log_panic(context: &str, payload: Box<dyn Any + Send>) {
-    if let Some(msg) = payload.downcast_ref::<&str>() {
-        log::error!("panic caught in {context}: {msg}");
-    } else if let Some(msg) = payload.downcast_ref::<String>() {
-        log::error!("panic caught in {context}: {msg}");
-    } else {
-        log::error!("panic caught in {context}");
-    }
-}
-
-fn catch_ffi_panic(context: &str, f: impl FnOnce()) {
-    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(f))
-        && let Err(nested) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            log_panic(context, payload);
-        }))
-    {
-        // Never allow a double-panic or panicking payload Drop to unwind across extern "system".
-        std::mem::forget(nested);
     }
 }
 
@@ -681,7 +669,7 @@ unsafe extern "system" fn wgl_delete_context_detour(hglrc: *mut c_void) -> BOOL 
             CONTEXT_EPOCH.fetch_add(1, Ordering::Release);
         }
         let mut dropped_session = false;
-        catch_ffi_panic("wglDeleteContext hook", || {
+        state::catch_ffi_panic("wglDeleteContext hook", || {
             dropped_session = drop_deleted_context_session(deleted);
         });
         if was_tracked || dropped_session {
@@ -697,11 +685,11 @@ unsafe extern "system" fn wgl_swap_buffers_detour(hdc: HDC) -> BOOL {
     let _in_flight = InFlightGuard::enter(&HOOK_IN_FLIGHT);
     let original_ptr = ORIGINAL_SWAP_BUFFERS.load(Ordering::SeqCst);
 
-    catch_ffi_panic("wglSwapBuffers hook", || {
+    state::catch_ffi_panic("wglSwapBuffers hook", || {
         on_swap_buffers(hdc);
     });
     if state::lifecycle_state() == state::LifecycleState::Stopping {
-        catch_ffi_panic("wglSwapBuffers shutdown cleanup", || {
+        state::catch_ffi_panic("wglSwapBuffers shutdown cleanup", || {
             cleanup_current_thread_session(true);
         });
     }
@@ -3203,6 +3191,569 @@ mod tests {
         });
         assert!(!has_live_session());
         assert!(ACTIVE_HOOK.lock().unwrap().is_none());
+        drop(wnd);
+    }
+
+    #[test]
+    fn menu_input_capture_key_toggle_cursor_and_wndproc_restore() {
+        use std::sync::atomic::AtomicIsize;
+        use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_INSERT, VK_SHIFT,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, GWLP_WNDPROC, GetCursor, GetWindowLongPtrW, HTCAPTION, HTCLIENT,
+            IDC_IBEAM, LoadCursorW, SendMessageW, SetCursor, SetWindowLongPtrW, WM_CHAR, WM_INPUT,
+            WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL, WM_SETCURSOR,
+        };
+
+        #[derive(Default)]
+        struct HostCounts {
+            wm_input: AtomicUsize,
+            mouse: AtomicUsize,
+            key: AtomicUsize,
+            chars: AtomicUsize,
+            set_cursor: AtomicUsize,
+        }
+
+        static HOST_COUNTS: HostCounts = HostCounts {
+            wm_input: AtomicUsize::new(0),
+            mouse: AtomicUsize::new(0),
+            key: AtomicUsize::new(0),
+            chars: AtomicUsize::new(0),
+            set_cursor: AtomicUsize::new(0),
+        };
+        static HOST_NEXT_PROC: AtomicIsize = AtomicIsize::new(0);
+
+        unsafe extern "system" fn counting_host_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_INPUT => {
+                    HOST_COUNTS.wm_input.fetch_add(1, Ordering::AcqRel);
+                    return 0;
+                }
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    HOST_COUNTS.mouse.fetch_add(1, Ordering::AcqRel);
+                }
+                WM_KEYDOWN | WM_KEYUP => {
+                    HOST_COUNTS.key.fetch_add(1, Ordering::AcqRel);
+                }
+                WM_CHAR => {
+                    HOST_COUNTS.chars.fetch_add(1, Ordering::AcqRel);
+                }
+                WM_SETCURSOR => {
+                    HOST_COUNTS.set_cursor.fetch_add(1, Ordering::AcqRel);
+                    // Simulate a game hiding the cursor on WM_SETCURSOR.
+                    unsafe { SetCursor(std::ptr::null_mut()) };
+                    return 1;
+                }
+                _ => {}
+            }
+            let _ = HOST_NEXT_PROC.load(Ordering::Acquire);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let _guard = test_guard();
+        HOST_COUNTS.wm_input.store(0, Ordering::Release);
+        HOST_COUNTS.mouse.store(0, Ordering::Release);
+        HOST_COUNTS.key.store(0, Ordering::Release);
+        HOST_COUNTS.chars.store(0, Ordering::Release);
+        HOST_COUNTS.set_cursor.store(0, Ordering::Release);
+
+        let wnd = TestGlContext::new(320, 240);
+        let gl = load_gl_context().expect("load active WGL context");
+        let host_proc_addr = counting_host_wndproc as *const () as usize as isize;
+        let prev = unsafe { SetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC, host_proc_addr) };
+        HOST_NEXT_PROC.store(prev, Ordering::Release);
+
+        let spy = SwapBuffersSpy::install();
+
+        let button_clicks = Arc::new(AtomicUsize::new(0));
+        let button_clicks_cb = Arc::clone(&button_clicks);
+        let button_center = Arc::new(Mutex::new([0.0f32; 2]));
+        let button_center_cb = Arc::clone(&button_center);
+        let input_center = Arc::new(Mutex::new([0.0f32; 2]));
+        let input_center_cb = Arc::clone(&input_center);
+        let typed_text = Arc::new(Mutex::new(String::new()));
+        let typed_text_cb = Arc::clone(&typed_text);
+        let seen_keys = Arc::new(Mutex::new(Vec::<crate::KeyEvent>::new()));
+        let seen_keys_cb = Arc::clone(&seen_keys);
+        let menu_open_flag = Arc::new(AtomicBool::new(false));
+        let menu_open_cb = Arc::clone(&menu_open_flag);
+        let last_wheel_h = Arc::new(Mutex::new(0.0f32));
+        let last_wheel_h_cb = Arc::clone(&last_wheel_h);
+        let left_mouse_down = Arc::new(AtomicBool::new(false));
+        let left_mouse_down_cb = Arc::clone(&left_mouse_down);
+
+        let mut menu_open = false;
+        crate::install(move |ctx| {
+            let mut keys = seen_keys_cb.lock().unwrap();
+            for &ev in ctx.key_events() {
+                keys.push(ev);
+                if ev.key == crate::KeyCode::INSERT && ev.pressed && !ev.repeat {
+                    menu_open = !menu_open;
+                }
+            }
+            drop(keys);
+            menu_open_cb.store(menu_open, Ordering::Release);
+
+            // Always draw a bright blue canvas background rectangle.
+            ctx.canvas().rect_filled(
+                [10.0, 10.0],
+                [260.0, 200.0],
+                Color::rgba8(0, 0, 255, 255),
+            );
+
+            if menu_open {
+                let mut text = typed_text_cb.lock().unwrap();
+                ctx.menu(|ui| {
+                    let wheel_h = ui.io().mouse_wheel_h();
+                    if wheel_h != 0.0 {
+                        *last_wheel_h_cb.lock().unwrap() = wheel_h;
+                    }
+                    left_mouse_down_cb.store(
+                        ui.is_mouse_down(dear_imgui_rs::MouseButton::Left),
+                        Ordering::Release,
+                    );
+                    ui.window("REN-6 Menu")
+                        .position([20.0, 20.0], dear_imgui_rs::Condition::Always)
+                        .size([220.0, 160.0], dear_imgui_rs::Condition::Always)
+                        .build(|| {
+                            if ui.button("Click Me") {
+                                button_clicks_cb.fetch_add(1, Ordering::AcqRel);
+                            }
+                            let bmin = ui.item_rect_min();
+                            let bmax = ui.item_rect_max();
+                            *button_center_cb.lock().unwrap() =
+                                [(bmin[0] + bmax[0]) * 0.5, (bmin[1] + bmax[1]) * 0.5];
+
+                            ui.input_text("Name", &mut text).build();
+                            let imin = ui.item_rect_min();
+                            let imax = ui.item_rect_max();
+                            *input_center_cb.lock().unwrap() =
+                                [(imin[0] + imax[0]) * 0.5, (imin[1] + imax[1]) * 0.5];
+                        });
+                });
+            }
+        })
+        .expect("install OpenGL hook");
+
+        let make_lparam = |x: i16, y: i16| -> LPARAM {
+            ((u32::from(x as u16)) | (u32::from(y as u16) << 16)) as LPARAM
+        };
+
+        // Frame 1 (menu closed): subclasses host HWND once.
+        let [w, h] = wnd.client_size();
+        clear_default_framebuffer(&gl, w as i32, h as i32);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC) },
+            crate::input::detour_addr_for_test()
+        );
+        assert_eq!(crate::input::tracked_hwnd_for_test(), wnd.hwnd as usize);
+
+        // Menu closed: all messages pass straight through to host WndProc.
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_INPUT, 0, 0);
+            SendMessageW(wnd.hwnd, WM_MOUSEMOVE, 0, make_lparam(40, 40));
+            SendMessageW(wnd.hwnd, WM_LBUTTONDOWN, 1, make_lparam(40, 40));
+            SendMessageW(wnd.hwnd, WM_LBUTTONUP, 0, make_lparam(40, 40));
+            SendMessageW(wnd.hwnd, WM_MOUSEWHEEL, (120i16 as u16 as usize) << 16, 0);
+            SendMessageW(wnd.hwnd, WM_MOUSEHWHEEL, (120i16 as u16 as usize) << 16, 0);
+            SendMessageW(wnd.hwnd, WM_KEYDOWN, b'A' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_CHAR, b'a' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_KEYUP, b'A' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_SETCURSOR, wnd.hwnd as usize, HTCLIENT as isize);
+        }
+        assert_eq!(HOST_COUNTS.wm_input.load(Ordering::Acquire), 1);
+        assert_eq!(HOST_COUNTS.mouse.load(Ordering::Acquire), 5);
+        assert_eq!(HOST_COUNTS.key.load(Ordering::Acquire), 2);
+        assert_eq!(HOST_COUNTS.chars.load(Ordering::Acquire), 1);
+        assert_eq!(HOST_COUNTS.set_cursor.load(Ordering::Acquire), 1);
+
+        // Send Right Shift (scancode 0x36) + INSERT press and repeat -> delivered via key_events().
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_KEYDOWN, usize::from(VK_SHIFT), (0x36 << 16) as isize);
+            SendMessageW(wnd.hwnd, WM_KEYDOWN, usize::from(VK_INSERT), 0);
+            SendMessageW(wnd.hwnd, WM_KEYDOWN, usize::from(VK_INSERT), 1isize << 30);
+        }
+
+        // Frame 2: client sees key_events, opens menu, and renders menu above blue canvas rect.
+        let menu_covered_blue = spy.watch_pixel(h as i32, 120, 100, |px| px[2] < 120);
+        clear_default_framebuffer(&gl, w as i32, h as i32);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        spy.clear_on_call();
+        assert!(menu_open_flag.load(Ordering::Acquire));
+        assert!(crate::input::is_menu_open());
+        assert!(
+            menu_covered_blue.load(Ordering::Acquire),
+            "menu window should draw above blue canvas rect"
+        );
+
+        {
+            let keys = seen_keys.lock().unwrap();
+            assert!(keys.contains(&crate::KeyEvent {
+                key: crate::KeyCode::RSHIFT,
+                pressed: true,
+                repeat: false,
+            }));
+            assert!(keys.contains(&crate::KeyEvent {
+                key: crate::KeyCode::INSERT,
+                pressed: true,
+                repeat: false,
+            }));
+            assert!(keys.contains(&crate::KeyEvent {
+                key: crate::KeyCode::INSERT,
+                pressed: true,
+                repeat: true,
+            }));
+        }
+
+        // Snapshot host counters now that menu is open.
+        let before_input = HOST_COUNTS.wm_input.load(Ordering::Acquire);
+        let before_mouse = HOST_COUNTS.mouse.load(Ordering::Acquire);
+        let before_set_cursor = HOST_COUNTS.set_cursor.load(Ordering::Acquire);
+
+        // Menu open: WM_INPUT, mouse, and WM_SETCURSOR(HTCLIENT) are blocked from host.
+        let [bx, by] = *button_center.lock().unwrap();
+        let btn_lp = make_lparam(bx as i16, by as i16);
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_INPUT, 0, 0);
+            SendMessageW(wnd.hwnd, WM_MOUSEMOVE, 0, btn_lp);
+            SendMessageW(wnd.hwnd, WM_MOUSEWHEEL, (120i16 as u16 as usize) << 16, 0);
+            // Positive Win32 WM_MOUSEHWHEEL (tilt right) must map to negative ImGui horizontal wheel.
+            SendMessageW(wnd.hwnd, WM_MOUSEHWHEEL, (120i16 as u16 as usize) << 16, 0);
+            let cur_res =
+                SendMessageW(wnd.hwnd, WM_SETCURSOR, wnd.hwnd as usize, HTCLIENT as isize);
+            assert_eq!(cur_res, 1);
+            assert!(!GetCursor().is_null(), "WM_SETCURSOR must set a visible OS cursor");
+        }
+        // Hover frame updates MousePos; ImGui trickles the subsequent wheel events to the next frame.
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert!(
+            (*last_wheel_h.lock().unwrap() - -1.0).abs() < 1e-4,
+            "WM_MOUSEHWHEEL +WHEEL_DELTA must invert sign for Dear ImGui"
+        );
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_LBUTTONDOWN, 1, btn_lp);
+            SendMessageW(wnd.hwnd, WM_LBUTTONUP, 0, btn_lp);
+        }
+        assert_eq!(HOST_COUNTS.wm_input.load(Ordering::Acquire), before_input);
+        assert_eq!(HOST_COUNTS.mouse.load(Ordering::Acquire), before_mouse);
+        assert_eq!(
+            HOST_COUNTS.set_cursor.load(Ordering::Acquire),
+            before_set_cursor
+        );
+
+        // Non-client WM_SETCURSOR still passes through to host.
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_SETCURSOR, wnd.hwnd as usize, HTCAPTION as isize);
+        }
+        assert_eq!(
+            HOST_COUNTS.set_cursor.load(Ordering::Acquire),
+            before_set_cursor + 1
+        );
+
+        // Run frames so ImGui processes button down+up trickle events and fires the button.
+        for _ in 0..3 {
+            assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        }
+        assert_eq!(button_clicks.load(Ordering::Acquire), 1);
+
+        // Simulate releasing LMB outside the window (no WM_LBUTTONUP, next WM_MOUSEMOVE lacks MK_LBUTTON).
+        let neutral_lp = make_lparam(5, 5);
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_LBUTTONDOWN, 1, neutral_lp);
+        }
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert!(left_mouse_down.load(Ordering::Acquire));
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_MOUSEMOVE, 0, neutral_lp);
+        }
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert!(
+            !left_mouse_down.load(Ordering::Acquire),
+            "WM_MOUSEMOVE without MK_LBUTTON must release stuck mouse button"
+        );
+
+        // Hover and click the InputText so ImGui captures keyboard and requests I-beam cursor.
+        let [ix, iy] = *input_center.lock().unwrap();
+        let inp_lp = make_lparam(ix as i16, iy as i16);
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_MOUSEMOVE, 0, inp_lp);
+        }
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_LBUTTONDOWN, 1, inp_lp);
+            SendMessageW(wnd.hwnd, WM_LBUTTONUP, 0, inp_lp);
+        }
+        for _ in 0..3 {
+            assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        }
+        assert!(crate::input::want_capture_keyboard());
+
+        // Hovering InputText maps WM_SETCURSOR(HTCLIENT) to IDC_IBEAM.
+        unsafe {
+            let cur_res =
+                SendMessageW(wnd.hwnd, WM_SETCURSOR, wnd.hwnd as usize, HTCLIENT as isize);
+            assert_eq!(cur_res, 1);
+            assert_eq!(GetCursor(), LoadCursorW(std::ptr::null_mut(), IDC_IBEAM));
+        }
+
+        // Type "Hi" into InputText: host must not receive WM_KEYDOWN/UP/WM_CHAR.
+        let before_key = HOST_COUNTS.key.load(Ordering::Acquire);
+        let before_chars = HOST_COUNTS.chars.load(Ordering::Acquire);
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_KEYDOWN, b'H' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_CHAR, b'H' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_KEYUP, b'H' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_KEYDOWN, b'I' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_CHAR, b'i' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_KEYUP, b'I' as usize, 0);
+        }
+        assert_eq!(HOST_COUNTS.key.load(Ordering::Acquire), before_key);
+        assert_eq!(HOST_COUNTS.chars.load(Ordering::Acquire), before_chars);
+        for _ in 0..3 {
+            assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        }
+        assert_eq!(*typed_text.lock().unwrap(), "Hi");
+
+        // Pressing INSERT even while ImGui captures keyboard still reaches key_events() to close the menu.
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_KEYDOWN, usize::from(VK_INSERT), 0);
+        }
+        assert_eq!(HOST_COUNTS.key.load(Ordering::Acquire), before_key);
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert!(!menu_open_flag.load(Ordering::Acquire));
+        assert!(!crate::input::is_menu_open());
+
+        // Menu closed again: WM_INPUT, mouse, key, WM_SETCURSOR immediately pass through to host.
+        let after_close_input = HOST_COUNTS.wm_input.load(Ordering::Acquire);
+        let after_close_mouse = HOST_COUNTS.mouse.load(Ordering::Acquire);
+        let after_close_key = HOST_COUNTS.key.load(Ordering::Acquire);
+        let after_close_cursor = HOST_COUNTS.set_cursor.load(Ordering::Acquire);
+        unsafe {
+            SendMessageW(wnd.hwnd, WM_INPUT, 0, 0);
+            SendMessageW(wnd.hwnd, WM_LBUTTONDOWN, 1, btn_lp);
+            SendMessageW(wnd.hwnd, WM_KEYDOWN, b'W' as usize, 0);
+            SendMessageW(wnd.hwnd, WM_SETCURSOR, wnd.hwnd as usize, HTCLIENT as isize);
+        }
+        assert_eq!(
+            HOST_COUNTS.wm_input.load(Ordering::Acquire),
+            after_close_input + 1
+        );
+        assert_eq!(
+            HOST_COUNTS.mouse.load(Ordering::Acquire),
+            after_close_mouse + 1
+        );
+        assert_eq!(HOST_COUNTS.key.load(Ordering::Acquire), after_close_key + 1);
+        assert_eq!(
+            HOST_COUNTS.set_cursor.load(Ordering::Acquire),
+            after_close_cursor + 1
+        );
+
+        // stop() restores the original host WndProc cleanly.
+        crate::stop().expect("stop should restore WndProc cleanly");
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC) },
+            host_proc_addr
+        );
+        assert_eq!(crate::input::tracked_hwnd_for_test(), 0);
+        drop(spy);
+        drop(wnd);
+    }
+
+    #[test]
+    fn wndproc_switches_across_windows_and_handles_destroy() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_WNDPROC, GetWindowLongPtrW};
+
+        let _guard = test_guard();
+        let wnd1 = TestGlContext::new(320, 240);
+        let wnd2 = TestGlContext::new(320, 240);
+        let orig1 = unsafe { GetWindowLongPtrW(wnd1.hwnd, GWLP_WNDPROC) };
+        let orig2 = unsafe { GetWindowLongPtrW(wnd2.hwnd, GWLP_WNDPROC) };
+
+        let spy = SwapBuffersSpy::install();
+        crate::install(|_ctx| {}).expect("install OpenGL hook");
+
+        // Frame on wnd1 subclasses wnd1.
+        unsafe {
+            assert_ne!(wglMakeCurrent(wnd1.hdc, wnd1.hglrc), 0);
+        }
+        assert_ne!(spy.call_wgl_swap(wnd1.hdc), 0);
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(wnd1.hwnd, GWLP_WNDPROC) },
+            crate::input::detour_addr_for_test()
+        );
+        assert_eq!(unsafe { GetWindowLongPtrW(wnd2.hwnd, GWLP_WNDPROC) }, orig2);
+
+        // Switching to wnd2 restores wnd1 first, then subclasses wnd2.
+        unsafe {
+            assert_ne!(wglMakeCurrent(wnd2.hdc, wnd2.hglrc), 0);
+        }
+        assert_ne!(spy.call_wgl_swap(wnd2.hdc), 0);
+        assert_eq!(unsafe { GetWindowLongPtrW(wnd1.hwnd, GWLP_WNDPROC) }, orig1);
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(wnd2.hwnd, GWLP_WNDPROC) },
+            crate::input::detour_addr_for_test()
+        );
+
+        // Destroying wnd2 triggers WM_NCDESTROY, clearing tracking so stop() succeeds cleanly.
+        drop(wnd2);
+        assert_eq!(crate::input::tracked_hwnd_for_test(), 0);
+
+        crate::stop().expect("stop after tracked HWND destruction should succeed");
+        drop(spy);
+        drop(wnd1);
+    }
+
+    #[test]
+    fn wndproc_panic_safety_and_chained_hook_retry_stop() {
+        use std::sync::atomic::AtomicIsize;
+        use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetWindowLongPtrW, SendMessageW,
+            SetWindowLongPtrW, WM_USER, WNDPROC,
+        };
+
+        static HOST_USER_MSG: AtomicUsize = AtomicUsize::new(0);
+        static OUTER_PREV: AtomicIsize = AtomicIsize::new(0);
+
+        unsafe extern "system" fn host_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_USER + 1 {
+                HOST_USER_MSG.fetch_add(1, Ordering::AcqRel);
+                return 42;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        unsafe extern "system" fn outer_hook_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let prev = OUTER_PREV.load(Ordering::Acquire);
+            let proc: WNDPROC = unsafe { std::mem::transmute(prev as usize) };
+            unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+        }
+
+        let _guard = test_guard();
+        HOST_USER_MSG.store(0, Ordering::Release);
+
+        let wnd = TestGlContext::new(320, 240);
+        let host_addr = host_proc as *const () as usize as isize;
+        unsafe { SetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC, host_addr) };
+
+        let spy = SwapBuffersSpy::install();
+        crate::install(|_ctx| {}).expect("install OpenGL hook");
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+
+        // Panic inside WndProc must be caught without unwinding across FFI and still forward to host.
+        crate::input::set_force_panic_for_test(true);
+        let res = unsafe { SendMessageW(wnd.hwnd, WM_USER + 1, 0, 0) };
+        crate::input::set_force_panic_for_test(false);
+        assert_eq!(res, 42);
+        assert_eq!(HOST_USER_MSG.load(Ordering::Acquire), 1);
+
+        // Chain an outer WndProc on top of ours: stop() must report HookRemoveFailed and keep pass-through working.
+        let prev = unsafe {
+            SetWindowLongPtrW(
+                wnd.hwnd,
+                GWLP_WNDPROC,
+                outer_hook_proc as *const () as usize as isize,
+            )
+        };
+        assert_eq!(prev, crate::input::detour_addr_for_test());
+        OUTER_PREV.store(prev, Ordering::Release);
+
+        let err = crate::stop().expect_err("stop must fail when outer WndProc hook is chained");
+        assert!(matches!(err, Error::HookRemoveFailed(_)));
+
+        // Messages through the outer hook still forward cleanly to the host WndProc.
+        assert_eq!(unsafe { SendMessageW(wnd.hwnd, WM_USER + 1, 0, 0) }, 42);
+        assert_eq!(HOST_USER_MSG.load(Ordering::Acquire), 2);
+
+        // Once the outer hook unhooks (restoring our detour), retrying stop() restores host_proc.
+        unsafe { SetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC, prev) };
+        crate::stop().expect("retry stop must restore original host WndProc");
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC) },
+            host_addr
+        );
+        assert_eq!(crate::input::tracked_hwnd_for_test(), 0);
+
+        drop(spy);
+        drop(wnd);
+    }
+
+    #[test]
+    fn stop_called_from_host_wndproc_does_not_deadlock() {
+        use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, GWLP_WNDPROC, GetWindowLongPtrW, SendMessageW, SetWindowLongPtrW,
+            WM_USER,
+        };
+
+        const WM_TEST_STOP: u32 = WM_USER + 2;
+        static STOP_RESULT: Mutex<Option<Result<(), Error>>> = Mutex::new(None);
+
+        unsafe extern "system" fn stop_on_msg_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_TEST_STOP {
+                *STOP_RESULT.lock().unwrap() = Some(crate::stop());
+                return 99;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let _guard = test_guard();
+        *STOP_RESULT.lock().unwrap() = None;
+
+        let wnd = TestGlContext::new(320, 240);
+        let host_addr = stop_on_msg_wndproc as *const () as usize as isize;
+        unsafe { SetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC, host_addr) };
+
+        let spy = SwapBuffersSpy::install();
+        crate::install(|_ctx| {}).expect("install OpenGL hook");
+        assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC) },
+            crate::input::detour_addr_for_test()
+        );
+
+        let res = unsafe { SendMessageW(wnd.hwnd, WM_TEST_STOP, 0, 0) };
+        assert_eq!(res, 99);
+        STOP_RESULT
+            .lock()
+            .unwrap()
+            .take()
+            .expect("host WndProc must run stop()")
+            .expect("stop() inside host WndProc must succeed without deadlocking");
+
+        assert!(!crate::is_installed());
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(wnd.hwnd, GWLP_WNDPROC) },
+            host_addr
+        );
+        assert_eq!(crate::input::tracked_hwnd_for_test(), 0);
+
+        drop(spy);
         drop(wnd);
     }
 }
