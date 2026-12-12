@@ -49,8 +49,11 @@ type WglSwapIntervalExt = unsafe extern "system" fn(i32) -> i32;
 type GlViewportFn = unsafe extern "system" fn(i32, i32, i32, i32);
 type GlClearColorFn = unsafe extern "system" fn(f32, f32, f32, f32);
 type GlClearFn = unsafe extern "system" fn(u32);
+type GlGetStringFn = unsafe extern "system" fn(u32) -> *const std::ffi::c_char;
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+const GL_RENDERER: u32 = 0x1F01;
+const GL_VERSION: u32 = 0x1F02;
 // Same clear color as Dear ImGui's examples; `inject_payload` checks it after stop().
 const CLEAR_COLOR: [f32; 3] = [0.45, 0.55, 0.60];
 
@@ -164,6 +167,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let gl_clear: GlClearFn = std::mem::transmute(
             GetProcAddress(opengl32, c"glClear".as_ptr().cast()).ok_or("glClear missing")?,
         );
+        // CI runs on Mesa llvmpipe: log what the driver actually exposes.
+        let gl_get_string: GlGetStringFn = std::mem::transmute(
+            GetProcAddress(opengl32, c"glGetString".as_ptr().cast())
+                .ok_or("glGetString missing")?,
+        );
+        for (name, id) in [("GL_RENDERER", GL_RENDERER), ("GL_VERSION", GL_VERSION)] {
+            let s = gl_get_string(id);
+            if !s.is_null() {
+                println!(
+                    "opengl_test: {name} = {}",
+                    std::ffi::CStr::from_ptr(s).to_string_lossy()
+                );
+            }
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while !SHOULD_CLOSE.load(Ordering::Acquire) {

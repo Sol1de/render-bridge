@@ -1,0 +1,50 @@
+name: Validate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [debug, release]
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTDOCFLAGS: -D warnings
+      # Runners have no GPU: force Mesa's software rasterizer instead of its D3D12 driver.
+      GALLIUM_DRIVER: llvmpipe
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - name: Formatting
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Mesa llvmpipe (OpenGL without a GPU)
+        run: ./.github/scripts/install-mesa.ps1 -BuildProfile '${{ matrix.profile }}'
+      - name: Lint, test, document and package
+        run: ./.github/scripts/validate.ps1 -BuildProfile '${{ matrix.profile }}'
+      - name: Injected OpenGL host (REN-7)
+        run: ./.github/scripts/opengl-host.ps1 -BuildProfile '${{ matrix.profile }}'
+      - name: Upload injection log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: inject-payload-${{ matrix.profile }}
+          path: |
+            target/${{ matrix.profile }}/examples/inject_payload.log
+            target/${{ matrix.profile }}/examples/inject_shots/
+          if-no-files-found: ignore
