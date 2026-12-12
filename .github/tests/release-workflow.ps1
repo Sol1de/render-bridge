@@ -70,7 +70,7 @@ $releaseTest = @{}
 foreach ($buildProfile in @('debug', 'release')) {
     $releaseTest.CargoCalls = @()
     & "$PSScriptRoot/../scripts/validate.ps1" -BuildProfile $buildProfile
-    $expected = @('clippy', 'test', 'doc', 'package')
+    $expected = @('clippy', 'test', 'test', 'doc', 'package')
     if ($releaseTest.CargoCalls.Count -ne $expected.Count) { throw 'Validation commands missing' }
     for ($i = 0; $i -lt $expected.Count; $i++) {
         $call = $releaseTest.CargoCalls[$i]

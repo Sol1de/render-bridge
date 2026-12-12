@@ -19,10 +19,10 @@ if ($actual -ne $sha256) { throw "Mesa archive hash mismatch: $actual" }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # opengl32.dll is not a KnownDLL: a copy next to an exe wins over System32's GDI 1.1 one.
-# deps/ holds the test binaries, examples/ the injected host.
-foreach ($dir in 'deps', 'examples') {
-    $dest = Join-Path 'target' (Join-Path $BuildProfile $dir)
+# examples/ holds the injected host. Test binaries move with cargo's build-dir layout:
+# validate.ps1 copies them a set from target/mesa once cargo says where they are.
+foreach ($dest in "target/$BuildProfile/examples", 'target/mesa') {
     New-Item -ItemType Directory -Force $dest | Out-Null
     Copy-Item (Join-Path $work 'x64\*.dll') $dest -Force
 }
-Write-Host "Mesa $version llvmpipe installed into target/$BuildProfile/{deps,examples}"
+Write-Host "Mesa $version llvmpipe installed into target/$BuildProfile/examples and target/mesa"
