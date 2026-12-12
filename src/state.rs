@@ -19,7 +19,7 @@ thread_local! {
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
-#[cfg(feature = "opengl")]
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LifecycleState {
     Idle,
@@ -27,10 +27,10 @@ pub(crate) enum LifecycleState {
     Stopping,
 }
 
-#[cfg(feature = "opengl")]
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
 struct CallbackGuard(bool);
 
-#[cfg(feature = "opengl")]
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
 impl CallbackGuard {
     fn enter() -> Self {
         let prev = IN_CALLBACK
@@ -40,7 +40,7 @@ impl CallbackGuard {
     }
 }
 
-#[cfg(feature = "opengl")]
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
 impl Drop for CallbackGuard {
     fn drop(&mut self) {
         let _ = IN_CALLBACK.try_with(|flag| flag.set(self.0));
@@ -72,7 +72,7 @@ pub(crate) fn catch_ffi_panic(context: &str, f: impl FnOnce()) {
     }
 }
 
-#[cfg(feature = "opengl")]
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
 pub(crate) fn lifecycle_state() -> LifecycleState {
     match STATE.load(Ordering::Acquire) {
         STATE_ACTIVE => LifecycleState::Active,
@@ -86,12 +86,12 @@ pub(crate) fn set_stopping_for_test() {
     STATE.store(STATE_STOPPING, Ordering::Release);
 }
 
-#[cfg(feature = "opengl")]
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
 pub(crate) fn session_generation() -> u64 {
     SESSION_GENERATION.load(Ordering::Acquire)
 }
 
-#[cfg(feature = "opengl")]
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
 pub(crate) fn with_callback<R>(f: impl FnOnce(&mut FrameCallback) -> R) -> Option<R> {
     let mut slot = CALLBACK.lock().unwrap_or_else(|e| {
         CALLBACK.clear_poison();
@@ -133,6 +133,17 @@ where
     Ok(())
 }
 
+/// Combines two stop results; `HookRemoveFailed` wins because the DLL must then stay loaded.
+pub(crate) fn merge_stop_results(a: Result<(), Error>, b: Result<(), Error>) -> Result<(), Error> {
+    match (a, b) {
+        (Err(err @ Error::HookRemoveFailed(_)), _) | (_, Err(err @ Error::HookRemoveFailed(_))) => {
+            Err(err)
+        }
+        (Err(err), _) | (_, Err(err)) => Err(err),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 pub(crate) fn stop() -> Result<(), Error> {
     if IN_CALLBACK.try_with(Cell::get).unwrap_or(false) {
         return Err(Error::Internal(
@@ -154,13 +165,7 @@ pub(crate) fn stop() -> Result<(), Error> {
     STATE.store(STATE_STOPPING, Ordering::Release);
     let input_res = crate::input::uninstall();
     let backend_res = crate::backend::stop();
-    let stop_res = match (input_res, backend_res) {
-        (Err(err @ Error::HookRemoveFailed(_)), _) | (_, Err(err @ Error::HookRemoveFailed(_))) => {
-            Err(err)
-        }
-        (Err(err), _) | (_, Err(err)) => Err(err),
-        (Ok(()), Ok(())) => Ok(()),
-    };
+    let stop_res = merge_stop_results(input_res, backend_res);
 
     let old_callback = {
         let mut slot = CALLBACK.lock().unwrap_or_else(|e| e.into_inner());

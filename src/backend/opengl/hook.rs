@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -13,7 +13,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_sys::core::BOOL;
 
 use super::OpenGlPresenter;
-use crate::backend::FrameSession;
+use crate::backend::{
+    FrameSession, IMGUI_RETRY_EPOCH as RETRY_EPOCH, InFlightGuard, ShutdownGate, ShutdownGuard,
+    drain_in_flight, lock_unpoison,
+};
 use crate::{Error, state};
 
 type WglSwapBuffersFn = unsafe extern "system" fn(HDC) -> BOOL;
@@ -33,11 +36,8 @@ struct HookEntry {
     delete_detour: TypedDetour<WglDeleteContextFn>,
 }
 
-const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-
 static ACTIVE_HOOK: Mutex<Option<HookEntry>> = Mutex::new(None);
-static SHUTDOWN_LOCK: Mutex<usize> = Mutex::new(0);
-static SHUTDOWN_CVAR: Condvar = Condvar::new();
+static SHUTDOWN_GATE: ShutdownGate = ShutdownGate::new();
 static ORIGINAL_SWAP_BUFFERS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIGINAL_DELETE_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static WGL_GET_CURRENT_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -47,8 +47,6 @@ static TRACKED_HGLRC: AtomicUsize = AtomicUsize::new(0);
 static CONTEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
 // Bumped on every successful wglDeleteContext so FailedInit::ContextError retries if a failed handle is recycled.
 static DELETE_EPOCH: AtomicU64 = AtomicU64::new(0);
-// Bumped only after releasing ImGui's lease to wake threads cached in FAILED_INIT without invalidating live sessions.
-static RETRY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HOOK_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static NEXT_INIT_ID: AtomicU64 = AtomicU64::new(1);
@@ -57,36 +55,6 @@ static FORCE_INIT_FAILURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 static ON_PRESENTER_INIT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
-#[cfg(test)]
-// Stored as `timeout_ms + 1` so 0 means "use DEFAULT_SHUTDOWN_TIMEOUT".
-static TEST_SHUTDOWN_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
-
-fn lock_shutdown() -> MutexGuard<'static, usize> {
-    SHUTDOWN_LOCK.lock().unwrap_or_else(|e| {
-        SHUTDOWN_LOCK.clear_poison();
-        e.into_inner()
-    })
-}
-
-struct LiveSessionGuard;
-
-impl LiveSessionGuard {
-    fn acquire() -> Self {
-        let mut live = lock_shutdown();
-        *live += 1;
-        Self
-    }
-}
-
-impl Drop for LiveSessionGuard {
-    fn drop(&mut self) {
-        let mut live = lock_shutdown();
-        *live = live.saturating_sub(1);
-        if *live == 0 {
-            SHUTDOWN_CVAR.notify_all();
-        }
-    }
-}
 
 struct RenderState {
     #[cfg(test)]
@@ -97,7 +65,7 @@ struct RenderState {
     pending_input: crate::input::PendingInput,
     // Drop `session` before `_live_guard` so stop() wakes only after GL/ImGui teardown finishes.
     session: FrameSession<OpenGlPresenter>,
-    _live_guard: LiveSessionGuard,
+    _live_guard: ShutdownGuard,
 }
 
 struct TlsSlot(RefCell<Option<Box<RenderState>>>);
@@ -154,22 +122,6 @@ thread_local! {
     static RENDER_STATE: TlsSlot = const { TlsSlot(RefCell::new(None)) };
 }
 
-struct InFlightGuard(&'static AtomicUsize);
-
-impl InFlightGuard {
-    fn enter(counter: &'static AtomicUsize) -> Self {
-        // SeqCst pairs with clear_hook_entry's SeqCst trampoline nulling + drain (Dekker protocol).
-        counter.fetch_add(1, Ordering::SeqCst);
-        Self(counter)
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 fn build_hook_entry(symbols: &WglSymbols) -> Result<HookEntry, Error> {
     let swap_detour = unsafe {
         TypedDetour::<WglSwapBuffersFn>::new(
@@ -196,23 +148,11 @@ fn build_hook_entry(symbols: &WglSymbols) -> Result<HookEntry, Error> {
     })
 }
 
-fn drain_hooks_in_flight() {
-    let mut spins = 0u32;
-    while HOOK_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
-        if spins < 64 {
-            spins += 1;
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
-
 fn clear_hook_entry(slot: &mut Option<HookEntry>) {
-    // SeqCst prevents StoreLoad reordering with drain_hooks_in_flight() so no late caller reads a freed stub.
+    // SeqCst prevents StoreLoad reordering with drain_in_flight() so no late caller reads a freed stub.
     ORIGINAL_SWAP_BUFFERS.store(std::ptr::null_mut(), Ordering::SeqCst);
     ORIGINAL_DELETE_CONTEXT.store(std::ptr::null_mut(), Ordering::SeqCst);
-    drain_hooks_in_flight();
+    drain_in_flight(&HOOK_IN_FLIGHT);
     *slot = None;
     WGL_GET_CURRENT_CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
     WGL_GET_CURRENT_DC.store(std::ptr::null_mut(), Ordering::Release);
@@ -244,24 +184,12 @@ fn install_hook_entry(slot: &mut Option<HookEntry>, symbols: &WglSymbols) -> Res
 
 pub(crate) fn install() -> Result<(), Error> {
     let symbols = resolve_wgl_symbols()?;
-    let mut slot = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-    ACTIVE_HOOK.clear_poison();
+    let mut slot = lock_unpoison(&ACTIVE_HOOK);
     install_hook_entry(&mut slot, &symbols)
 }
 
-fn shutdown_timeout() -> Duration {
-    #[cfg(test)]
-    if let Some(ms) = TEST_SHUTDOWN_TIMEOUT_MS
-        .load(Ordering::Acquire)
-        .checked_sub(1)
-    {
-        return Duration::from_millis(ms);
-    }
-    DEFAULT_SHUTDOWN_TIMEOUT
-}
-
 fn has_live_session() -> bool {
-    *lock_shutdown() > 0
+    SHUTDOWN_GATE.has_live_session()
 }
 
 pub(crate) fn cleanup_idle_session() -> bool {
@@ -269,28 +197,14 @@ pub(crate) fn cleanup_idle_session() -> bool {
     has_live_session()
 }
 
-fn wait_for_render_thread_shutdown() {
-    let live = lock_shutdown();
-    if *live == 0 {
-        return;
-    }
-    if SHUTDOWN_CVAR
-        .wait_timeout_while(live, shutdown_timeout(), |live| *live > 0)
-        .is_err()
-    {
-        SHUTDOWN_LOCK.clear_poison();
-    }
-}
-
 pub(crate) fn stop() -> Result<(), Error> {
     // If stop() is called on the render thread itself, free its GL/ImGui session now
-    // rather than waiting on SHUTDOWN_CVAR for our own thread.
+    // rather than waiting on SHUTDOWN_GATE for our own thread.
     cleanup_current_thread_session(true);
 
-    wait_for_render_thread_shutdown();
+    SHUTDOWN_GATE.wait();
 
-    let mut slot = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-    ACTIVE_HOOK.clear_poison();
+    let mut slot = lock_unpoison(&ACTIVE_HOOK);
 
     if let Some(entry) = slot.as_ref() {
         let mut tx = Transaction::new();
@@ -299,7 +213,7 @@ pub(crate) fn stop() -> Result<(), Error> {
             return Err(Error::HookRemoveFailed(err.to_string()));
         }
 
-        drain_hooks_in_flight();
+        drain_in_flight(&HOOK_IN_FLIGHT);
         // shortcut: wait 50ms (>1 Windows scheduler quantum even under timeBeginPeriod(1))
         // for any thread resumed in detour's relay/prologue window before HOOK_IN_FLIGHT++
         // to enter and finish while trampolines are still valid; user-mode inline unhooking
@@ -563,8 +477,8 @@ fn init_render_state(
 
     match init_res {
         Ok(mut session) => {
-            let live_guard = LiveSessionGuard::acquire();
-            // Ordered with wait_for_render_thread_shutdown() via SHUTDOWN_LOCK:
+            let live_guard = SHUTDOWN_GATE.acquire();
+            // Ordered with SHUTDOWN_GATE.wait():
             // if stop() began before we registered, tear down immediately on this GL context.
             if state::lifecycle_state() != state::LifecycleState::Active {
                 session.destroy();
@@ -814,14 +728,14 @@ mod tests {
     impl Drop for StopGuard {
         fn drop(&mut self) {
             FORCE_INIT_FAILURE.store(false, Ordering::Release);
-            TEST_SHUTDOWN_TIMEOUT_MS.store(0, Ordering::Release);
+            SHUTDOWN_GATE.clear_test_timeout();
             *ON_PRESENTER_INIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let _ = crate::stop();
         }
     }
 
     fn set_test_shutdown_timeout(ms: u64) {
-        TEST_SHUTDOWN_TIMEOUT_MS.store(ms + 1, Ordering::Release);
+        SHUTDOWN_GATE.set_test_timeout_ms(ms);
     }
 
     // Tuple fields drop in order: StopGuard runs while IMGUI_TEST_LOCK is still held.
@@ -1372,7 +1286,7 @@ mod tests {
             matches!(stop_res, Err(Error::ShutdownTimeout)),
             "expected ShutdownTimeout while render thread is blocked, got {stop_res:?}"
         );
-        TEST_SHUTDOWN_TIMEOUT_MS.store(0, Ordering::Release);
+        SHUTDOWN_GATE.clear_test_timeout();
 
         // Recreate context while wglDeleteContext is unhooked (CONTEXT_EPOCH does not change),
         // then create live host GL objects whose numeric IDs overlap with the old presenter's objects.

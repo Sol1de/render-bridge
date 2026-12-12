@@ -1,6 +1,15 @@
 #[cfg(feature = "opengl")]
 pub(crate) mod opengl;
+#[cfg(feature = "vulkan")]
+pub(crate) mod vulkan;
 
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+use std::sync::{Condvar, Mutex, MutexGuard};
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+use std::time::Duration;
 use std::time::Instant;
 
 use dear_imgui_rs::BackendFlags;
@@ -148,6 +157,10 @@ impl<P: Presenter> FrameSession<P> {
         self.presenter.destroy(&mut self.imgui);
     }
 
+    pub(crate) fn presenter_mut(&mut self) -> &mut P {
+        &mut self.presenter
+    }
+
     #[cfg(test)]
     pub(crate) fn parts_mut(&mut self) -> (&mut P, &mut dear_imgui_rs::Context) {
         (&mut self.presenter, &mut self.imgui)
@@ -163,37 +176,224 @@ pub(crate) fn compute_delta_time(last_frame: &mut Option<Instant>, now: Instant)
     dt.clamp(MIN_DELTA_TIME, MAX_DELTA_TIME)
 }
 
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+pub(crate) struct InFlightGuard(&'static AtomicUsize);
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+impl InFlightGuard {
+    pub(crate) fn enter(counter: &'static AtomicUsize) -> Self {
+        // SeqCst pairs with trampoline nulling + drain_in_flight() (Dekker protocol).
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+pub(crate) fn drain_in_flight(counter: &AtomicUsize) {
+    let mut spins = 0u32;
+    while counter.load(Ordering::SeqCst) != 0 {
+        if spins < 64 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+pub(crate) fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| {
+        mutex.clear_poison();
+        e.into_inner()
+    })
+}
+
+/// Shared epoch bumped whenever any backend releases `dear-imgui-rs`'s single-context lease,
+/// waking threads cached in `FAILED_INIT` across both OpenGL and Vulkan.
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+pub(crate) static IMGUI_RETRY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+pub(crate) struct ShutdownGate {
+    live: Mutex<usize>,
+    cvar: Condvar,
+    #[cfg(test)]
+    // Stored as `timeout_ms + 1` so 0 means "use DEFAULT_SHUTDOWN_TIMEOUT".
+    test_timeout_ms: AtomicU64,
+}
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+pub(crate) struct ShutdownGuard(&'static ShutdownGate);
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+impl ShutdownGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            live: Mutex::new(0),
+            cvar: Condvar::new(),
+            #[cfg(test)]
+            test_timeout_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn acquire(&'static self) -> ShutdownGuard {
+        let mut live = lock_unpoison(&self.live);
+        *live += 1;
+        ShutdownGuard(self)
+    }
+
+    pub(crate) fn has_live_session(&self) -> bool {
+        *lock_unpoison(&self.live) > 0
+    }
+
+    pub(crate) fn wait(&self) {
+        let live = lock_unpoison(&self.live);
+        if *live == 0 {
+            return;
+        }
+        if self
+            .cvar
+            .wait_timeout_while(live, self.timeout(), |live| *live > 0)
+            .is_err()
+        {
+            self.live.clear_poison();
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ms) = self
+            .test_timeout_ms
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+        {
+            return Duration::from_millis(ms);
+        }
+        DEFAULT_SHUTDOWN_TIMEOUT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_timeout_ms(&self, ms: u64) {
+        self.test_timeout_ms.store(ms + 1, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_timeout(&self) {
+        self.test_timeout_ms.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        let mut live = lock_unpoison(&self.0.live);
+        *live = live.saturating_sub(1);
+        if *live == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+#[cfg(feature = "opengl")]
+const BACKEND_OPENGL: u8 = 1 << 0;
+#[cfg(feature = "vulkan")]
+const BACKEND_VULKAN: u8 = 1 << 1;
+
+static ACTIVE_BACKENDS: AtomicU8 = AtomicU8::new(0);
+
 pub(crate) fn install() -> Result<(), crate::Error> {
+    #[allow(unused_mut)]
+    let mut installed: u8 = 0;
+    #[allow(unused_mut)]
+    let mut first_err: Option<crate::Error> = None;
+
+    // Install hooks for every compiled backend whose runtime DLL is loaded in the process.
+    // A Vulkan host may incidentally load opengl32.dll and an OpenGL host may probe vulkan-1.dll;
+    // whichever API actually presents frames drives the session. If one unused backend fails to
+    // hook (e.g. patched by another overlay), keep the working backend instead of failing install.
     #[cfg(feature = "opengl")]
-    {
-        opengl::hook::install()
+    match opengl::hook::install() {
+        Ok(()) => installed |= BACKEND_OPENGL,
+        Err(crate::Error::UnsupportedBackend) => {}
+        Err(err) => {
+            log::warn!("OpenGL backend hook install failed: {err}");
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
     }
-    #[cfg(not(feature = "opengl"))]
-    {
-        Err(crate::Error::UnsupportedBackend)
+
+    #[cfg(feature = "vulkan")]
+    match vulkan::hook::install() {
+        Ok(()) => installed |= BACKEND_VULKAN,
+        Err(crate::Error::UnsupportedBackend) => {}
+        Err(err) => {
+            log::warn!("Vulkan backend hook install failed: {err}");
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
     }
+
+    if installed == 0 {
+        return Err(first_err.unwrap_or(crate::Error::UnsupportedBackend));
+    }
+    ACTIVE_BACKENDS.store(installed, Ordering::Release);
+    Ok(())
 }
 
 pub(crate) fn stop() -> Result<(), crate::Error> {
+    let active = ACTIVE_BACKENDS.load(Ordering::Acquire);
+    #[allow(unused_mut)]
+    let mut remaining = active;
+    #[allow(unused_mut)]
+    let mut result: Result<(), crate::Error> = Ok(());
+
+    #[cfg(feature = "vulkan")]
+    if active & BACKEND_VULKAN != 0 {
+        let res = vulkan::hook::stop();
+        if !matches!(res, Err(crate::Error::HookRemoveFailed(_))) {
+            remaining &= !BACKEND_VULKAN;
+        }
+        result = crate::state::merge_stop_results(result, res);
+    }
+
     #[cfg(feature = "opengl")]
-    {
-        opengl::hook::stop()
+    if active & BACKEND_OPENGL != 0 {
+        let res = opengl::hook::stop();
+        if !matches!(res, Err(crate::Error::HookRemoveFailed(_))) {
+            remaining &= !BACKEND_OPENGL;
+        }
+        result = crate::state::merge_stop_results(result, res);
     }
-    #[cfg(not(feature = "opengl"))]
-    {
-        Ok(())
-    }
+
+    ACTIVE_BACKENDS.store(remaining, Ordering::Release);
+    result
 }
 
 pub(crate) fn cleanup_idle_session() -> bool {
+    #[allow(unused_mut)]
+    let mut lingering = false;
+    #[cfg(feature = "vulkan")]
+    {
+        lingering |= vulkan::hook::cleanup_idle_session();
+    }
     #[cfg(feature = "opengl")]
     {
-        opengl::hook::cleanup_idle_session()
+        lingering |= opengl::hook::cleanup_idle_session();
     }
-    #[cfg(not(feature = "opengl"))]
-    {
-        false
-    }
+    lingering
 }
 
 #[cfg(test)]

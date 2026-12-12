@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -29,6 +35,17 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "dear-imgui-ash"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cca58a3e97ebe31bb9d45c78b28701222c257e4c7d8a00afeb0a1b4abcc79d8"
+dependencies = [
+ "ash",
+ "dear-imgui-rs",
+ "thiserror",
+]
 
 [[package]]
 name = "dear-imgui-build-support"
@@ -272,6 +289,8 @@ dependencies = [
 name = "render-bridge"
 version = "0.1.0"
 dependencies = [
+ "ash",
+ "dear-imgui-ash",
  "dear-imgui-glow",
  "dear-imgui-rs",
  "detour",

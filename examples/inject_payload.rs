@@ -190,27 +190,39 @@ fn run() -> bool {
         GetCurrentProcessId()
     }));
 
-    let Some(hwnd) = wait_for(Duration::from_secs(10), || {
+    let Some((hwnd, is_vulkan)) = wait_for(Duration::from_secs(10), || {
+        let vulkan = unsafe { GetModuleHandleA(c"vulkan-1.dll".as_ptr().cast()) };
         let opengl = unsafe { GetModuleHandleA(c"opengl32.dll".as_ptr().cast()) };
-        (!opengl.is_null())
+        let has_gfx = !vulkan.is_null() || !opengl.is_null();
+        has_gfx
             .then(|| find_window(unsafe { GetCurrentProcessId() }))
             .flatten()
+            .map(|hwnd| (hwnd, !vulkan.is_null()))
     }) else {
-        log_line("FAIL: no visible window / opengl32.dll in host");
+        log_line("FAIL: no visible window / graphics DLL (vulkan-1.dll or opengl32.dll) in host");
         log_line("RESULT FAIL");
         return true;
     };
+    log_line(&format!(
+        "detected host graphics backend: {}",
+        if is_vulkan { "vulkan" } else { "opengl" }
+    ));
 
     let orig_wndproc = wndproc(hwnd);
-    let orig_prologue = swap_prologue();
+    // Check wglSwapBuffers whenever OpenGL is hooked, even in a host that also loaded vulkan-1.dll.
+    let opengl_hooked = cfg!(feature = "opengl")
+        && !unsafe { GetModuleHandleA(c"opengl32.dll".as_ptr().cast()) }.is_null();
+    let orig_prologue = opengl_hooked.then(swap_prologue);
     let shot = |name: &str| capture(hwnd, &shots.join(format!("r{run_id}_{name}.bmp")));
 
     // 1. Display.
     check(install_scenario_callback().is_ok(), "install() succeeds");
-    check(
-        swap_prologue() != orig_prologue,
-        "wglSwapBuffers is detoured after install()",
-    );
+    if let Some(orig) = orig_prologue {
+        check(
+            swap_prologue() != orig,
+            "wglSwapBuffers is detoured after install()",
+        );
+    }
     check(wait_frames(30), "callback runs on host frames");
     check(
         wndproc(hwnd) != orig_wndproc,
@@ -317,7 +329,7 @@ fn run() -> bool {
         !IN_FRAME.load(Ordering::Acquire),
         "in-flight frame finished before stop() returned",
     );
-    check_stopped(hwnd, orig_wndproc, &orig_prologue, &shot, "6_after_stop");
+    check_stopped(hwnd, orig_wndproc, orig_prologue, &shot, "6_after_stop");
 
     // 6. Reinstall in the same DLL instance.
     check(
@@ -353,7 +365,7 @@ fn run() -> bool {
     let res = stop();
     log_line(&format!("final stop() -> {res:?}"));
     check(res.is_ok(), "final stop() returns Ok");
-    check_stopped(hwnd, orig_wndproc, &orig_prologue, &shot, "8_final_stop");
+    check_stopped(hwnd, orig_wndproc, orig_prologue, &shot, "8_final_stop");
 
     let failures = FAILURES.load(Ordering::Acquire);
     log_line(&if failures == 0 {
@@ -368,7 +380,7 @@ fn run() -> bool {
 fn check_stopped(
     hwnd: HWND,
     orig_wndproc: isize,
-    orig_prologue: &[u8; 16],
+    orig_prologue: Option<[u8; 16]>,
     shot: &dyn Fn(&str) -> Option<Shot>,
     step: &str,
 ) {
@@ -382,10 +394,12 @@ fn check_stopped(
         wndproc(hwnd) == orig_wndproc,
         &format!("{step}: host WndProc restored"),
     );
-    check(
-        swap_prologue() == *orig_prologue,
-        &format!("{step}: wglSwapBuffers prologue restored"),
-    );
+    if let Some(orig) = orig_prologue {
+        check(
+            swap_prologue() == orig,
+            &format!("{step}: wglSwapBuffers prologue restored"),
+        );
+    }
     let mut reply = 0usize;
     let alive =
         unsafe { SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut reply) };

@@ -7,16 +7,23 @@ rust-version = "1.95"
 [features]
 default = ["opengl"]
 opengl = ["dep:dear-imgui-glow", "dep:glow"]
+vulkan = ["dep:dear-imgui-ash", "dep:ash"]
 
-# DLL injected into an OpenGL host (`opengl_test` by default) by `injector`.
+# DLL injected into a host (`opengl_test` by default, or `vulkan_test`) by `injector`.
 [[example]]
 name = "inject_payload"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "vulkan_test"
+required-features = ["vulkan"]
 
 [dependencies]
 dear-imgui-rs = "0.23"
 dear-imgui-glow = { version = "0.23", optional = true }
 glow = { version = "0.18", optional = true }
+dear-imgui-ash = { version = "0.23", default-features = false, features = ["dynamic-rendering"], optional = true }
+ash = { version = "0.38", default-features = false, features = ["debug", "std"], optional = true }
 detour = "0.11"
 thiserror = "2"
 log = "0.4"

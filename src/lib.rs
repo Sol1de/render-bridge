@@ -71,8 +71,14 @@ mod tests {
         stop().expect("idle stop should be a no-op");
         assert!(!is_installed());
 
-        #[cfg(feature = "opengl")]
+        #[cfg(any(feature = "opengl", feature = "vulkan"))]
         {
+            #[cfg(all(feature = "vulkan", not(feature = "opengl")))]
+            let _vk_loaded = unsafe {
+                windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
+                    c"vulkan-1.dll".as_ptr().cast(),
+                )
+            };
             install(|_ctx| {}).expect("initial install should succeed");
             assert!(is_installed());
 
@@ -170,7 +176,7 @@ mod tests {
             assert!(!is_installed());
         }
 
-        #[cfg(not(feature = "opengl"))]
+        #[cfg(not(any(feature = "opengl", feature = "vulkan")))]
         {
             assert!(matches!(install(|_ctx| {}), Err(Error::UnsupportedBackend)));
             assert!(!is_installed());
