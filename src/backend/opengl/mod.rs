@@ -78,9 +78,7 @@ impl Drop for OpenGlPresenter {
     fn drop(&mut self) {
         if !self.destroyed {
             self.destroyed = true;
-            log::warn!(
-                "OpenGlPresenter dropped without explicit destroy(); skipping GL teardown"
-            );
+            log::warn!("OpenGlPresenter dropped without explicit destroy(); skipping GL teardown");
         }
     }
 }
@@ -132,8 +130,8 @@ pub(super) mod tests {
     use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
     use windows_sys::Win32::Graphics::OpenGL::{
         ChoosePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_MAIN_PLANE,
-        PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat,
-        wglCreateContext, wglDeleteContext, wglGetProcAddress, wglMakeCurrent,
+        PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, wglCreateContext,
+        wglDeleteContext, wglGetProcAddress, wglMakeCurrent,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -273,7 +271,10 @@ pub(super) mod tests {
             unsafe {
                 assert!(GetClientRect(self.hwnd, &mut rect) != 0);
             }
-            [(rect.right - rect.left) as f32, (rect.bottom - rect.top) as f32]
+            [
+                (rect.right - rect.left) as f32,
+                (rect.bottom - rect.top) as f32,
+            ]
         }
     }
 
@@ -305,13 +306,7 @@ pub(super) mod tests {
         }
     }
 
-    fn read_pixels_rgba(
-        gl: &glow::Context,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    ) -> Vec<u8> {
+    fn read_pixels_rgba(gl: &glow::Context, x: i32, y: i32, width: i32, height: i32) -> Vec<u8> {
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
@@ -684,7 +679,10 @@ pub(super) mod tests {
 
         // Red line at (70, 20).
         let line_px = read_screen_pixel(&gl, h, 70, 20);
-        assert!(line_px[0] > 200 && line_px[1] < 40 && line_px[2] < 40, "line_px={line_px:?}");
+        assert!(
+            line_px[0] > 200 && line_px[1] < 40 && line_px[2] < 40,
+            "line_px={line_px:?}"
+        );
 
         // Green outline rect border at (60, 51), hollow center at (60, 80).
         let rect_edge_px = read_screen_pixel(&gl, h, 60, 51);
@@ -720,7 +718,8 @@ pub(super) mod tests {
         clear_default_framebuffer(&gl, w, h);
         let menu_opened = session
             .render_frame(size, &[], |ctx| {
-                ctx.canvas().rect_filled([140.0, 50.0], [220.0, 110.0], blue);
+                ctx.canvas()
+                    .rect_filled([140.0, 50.0], [220.0, 110.0], blue);
                 ctx.menu(|ui| {
                     ui.window("Z-Order Check")
                         .position([180.0, 40.0], dear_imgui_rs::Condition::Always)

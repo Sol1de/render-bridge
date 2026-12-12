@@ -3,9 +3,9 @@ pub(crate) mod opengl;
 #[cfg(feature = "vulkan")]
 pub(crate) mod vulkan;
 
+use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(any(feature = "opengl", feature = "vulkan"))]
 use std::sync::atomic::{AtomicU64, AtomicUsize};
-use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(any(feature = "opengl", feature = "vulkan"))]
 use std::sync::{Condvar, Mutex, MutexGuard};
 #[cfg(any(feature = "opengl", feature = "vulkan"))]
@@ -273,11 +273,7 @@ impl ShutdownGate {
 
     fn timeout(&self) -> Duration {
         #[cfg(test)]
-        if let Some(ms) = self
-            .test_timeout_ms
-            .load(Ordering::Acquire)
-            .checked_sub(1)
-        {
+        if let Some(ms) = self.test_timeout_ms.load(Ordering::Acquire).checked_sub(1) {
             return Duration::from_millis(ms);
         }
         DEFAULT_SHUTDOWN_TIMEOUT

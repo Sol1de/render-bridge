@@ -332,9 +332,7 @@ fn resolve_active_frame(hdc: HDC) -> Option<(usize, HWND, [f32; 2])> {
     }
 
     let current_dc = current_hdc();
-    if current_dc.is_null()
-        || (current_dc != hdc && unsafe { WindowFromDC(current_dc) } != hwnd)
-    {
+    if current_dc.is_null() || (current_dc != hdc && unsafe { WindowFromDC(current_dc) } != hwnd) {
         return None;
     }
 
@@ -708,7 +706,10 @@ mod tests {
             let flag = Arc::clone(&matched);
             self.set_on_call(move |_hdc| {
                 let gl = load_gl_context().expect("active GL in spy");
-                flag.store(pred(read_screen_pixel(&gl, fb_height, x, y)), Ordering::Release);
+                flag.store(
+                    pred(read_screen_pixel(&gl, fb_height, x, y)),
+                    Ordering::Release,
+                );
             });
             matched
         }
@@ -923,7 +924,10 @@ mod tests {
         // 4) Unavailable OpenGL context (wglMakeCurrent null): skip callback, still call original once.
         wnd1.resize(320, 240);
         unsafe {
-            assert_ne!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            assert_ne!(
+                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
         }
         spy.call_wgl_swap(wnd1.hdc);
         assert_eq!(spy.calls(), 4);
@@ -1103,11 +1107,8 @@ mod tests {
         let cb1_counter = Arc::clone(&cb1_calls);
         crate::install(move |ctx| {
             cb1_counter.fetch_add(1, Ordering::AcqRel);
-            ctx.canvas().rect_filled(
-                [10.0, 10.0],
-                [50.0, 50.0],
-                Color::rgba8(255, 0, 0, 255),
-            );
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [50.0, 50.0], Color::rgba8(255, 0, 0, 255));
         })
         .expect("cross-thread install 1");
 
@@ -1224,7 +1225,10 @@ mod tests {
         clear_default_framebuffer(&gl1, 320, 240);
         assert_ne!(spy.call_wgl_swap(primary.hdc), 0);
         let epoch_before = CONTEXT_EPOCH.load(Ordering::Acquire);
-        assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), primary.hglrc as usize);
+        assert_eq!(
+            TRACKED_HGLRC.load(Ordering::Acquire),
+            primary.hglrc as usize
+        );
 
         // 2) Secondary GL thread calls wglSwapBuffers: hits ContextAlreadyActive, calls original once,
         // and must NOT overwrite TRACKED_HGLRC.
@@ -1240,7 +1244,10 @@ mod tests {
         });
         secondary.join().expect("join secondary GL thread");
         assert_eq!(spy.calls(), 2);
-        assert_eq!(TRACKED_HGLRC.load(Ordering::Acquire), primary.hglrc as usize);
+        assert_eq!(
+            TRACKED_HGLRC.load(Ordering::Acquire),
+            primary.hglrc as usize
+        );
 
         // 3) Recreating the primary context (even with a reused HGLRC handle) must bump CONTEXT_EPOCH
         // and render cleanly on the new context.
@@ -1317,9 +1324,18 @@ mod tests {
 
         RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_none()));
         unsafe {
-            assert!(gl.is_buffer(host_buf1), "host buffer 1 must not be deleted by stale teardown");
-            assert!(gl.is_buffer(host_buf2), "host buffer 2 must not be deleted by stale teardown");
-            assert!(gl.is_texture(host_tex), "host texture must not be deleted by stale teardown");
+            assert!(
+                gl.is_buffer(host_buf1),
+                "host buffer 1 must not be deleted by stale teardown"
+            );
+            assert!(
+                gl.is_buffer(host_buf2),
+                "host buffer 2 must not be deleted by stale teardown"
+            );
+            assert!(
+                gl.is_texture(host_tex),
+                "host texture must not be deleted by stale teardown"
+            );
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1483,7 +1499,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             unsafe {
-                assert_ne!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+                assert_ne!(
+                    wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()),
+                    0
+                );
                 windows_sys::Win32::Graphics::Gdi::ReleaseDC(wnd_a.hwnd, wnd_a.hdc);
                 windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(wnd_a.hwnd);
             }
@@ -1611,7 +1630,10 @@ mod tests {
 
         // Unbind on the render thread and delete the tracked context from another thread.
         unsafe {
-            assert_ne!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            assert_ne!(
+                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
         }
         let old_hglrc = wnd.hglrc as usize;
         std::thread::spawn(move || unsafe {
@@ -1774,8 +1796,16 @@ mod tests {
         state::set_stopping_for_test();
         assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
 
-        assert_eq!(cb_calls.load(Ordering::Acquire), 1, "callback must not run during Stopping");
-        assert_eq!(spy.calls(), 2, "original wglSwapBuffers must still run once");
+        assert_eq!(
+            cb_calls.load(Ordering::Acquire),
+            1,
+            "callback must not run during Stopping"
+        );
+        assert_eq!(
+            spy.calls(),
+            2,
+            "original wglSwapBuffers must still run once"
+        );
         RENDER_STATE.with(|cell| assert!(cell.0.borrow().is_none(), "session must be destroyed"));
         assert_eq!(
             snapshot_gl(&gl, caps),
@@ -2176,7 +2206,8 @@ mod tests {
         };
         assert_ne!(orig_byte, 0x90);
 
-        let err = crate::stop().expect_err("stop must fail while external patch sits on hook target");
+        let err =
+            crate::stop().expect_err("stop must fail while external patch sits on hook target");
         assert!(matches!(err, Error::HookRemoveFailed(_)));
         assert!(
             cb_dropped.load(Ordering::Acquire),
@@ -2190,7 +2221,10 @@ mod tests {
         });
         assert!(!crate::is_installed());
         assert!(state::lifecycle_state() == state::LifecycleState::Stopping);
-        assert!(matches!(crate::install(|_| {}), Err(Error::AlreadyInstalled)));
+        assert!(matches!(
+            crate::install(|_| {}),
+            Err(Error::AlreadyInstalled)
+        ));
 
         // Frames passing through the still-active swap hook skip the dropped callback and present once.
         assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
@@ -2358,7 +2392,10 @@ mod tests {
             let wgl_swap_buffers = wgl_swap_buffers_fn();
             b_ready_bg.store(true, Ordering::Release);
             for step in 1..=3 {
-                wait_until(|| b_turn_bg.load(Ordering::Acquire) >= step, "thread B step");
+                wait_until(
+                    || b_turn_bg.load(Ordering::Acquire) >= step,
+                    "thread B step",
+                );
                 assert_ne!(unsafe { wgl_swap_buffers(wnd_b.hdc) }, 0);
                 b_done_bg.store(step, Ordering::Release);
             }
@@ -2557,7 +2594,10 @@ mod tests {
         // 3) Unbind wnd_a on main thread and delete its context from a third thread while Thread B is live.
         let old_hglrc_a = wnd_a.hglrc as usize;
         unsafe {
-            assert_ne!(wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            assert_ne!(
+                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
         }
         std::thread::spawn(move || unsafe {
             assert_ne!(wglDeleteContext(old_hglrc_a as *mut c_void), 0);
@@ -2817,18 +2857,26 @@ mod tests {
             drop(gl);
             drop(wnd);
         });
-        let thread_a_guard = ThreadStopGuard::new(
-            vec![Arc::clone(&a_resume), Arc::clone(&a_exit)],
-            thread_a,
-        );
+        let thread_a_guard =
+            ThreadStopGuard::new(vec![Arc::clone(&a_resume), Arc::clone(&a_exit)], thread_a);
 
-        wait_until(|| a_rendered.load(Ordering::Acquire), "thread A initial frame");
+        wait_until(
+            || a_rendered.load(Ordering::Acquire),
+            "thread A initial frame",
+        );
         assert_eq!(cb1_calls.load(Ordering::Acquire), 1);
 
         // Stop must time out rather than deadlock, still unhook, drop callback, and return to Idle.
-        let err = crate::stop().expect_err("stop must time out when render thread stops presenting");
-        assert!(matches!(err, Error::ShutdownTimeout), "unexpected error: {err:?}");
-        assert!(cb1_dropped.load(Ordering::Acquire), "callback must be dropped on timeout");
+        let err =
+            crate::stop().expect_err("stop must time out when render thread stops presenting");
+        assert!(
+            matches!(err, Error::ShutdownTimeout),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            cb1_dropped.load(Ordering::Acquire),
+            "callback must be dropped on timeout"
+        );
         assert!(!crate::is_installed());
         assert!(state::lifecycle_state() == state::LifecycleState::Idle);
         assert!(ACTIVE_HOOK.lock().unwrap().is_none());
@@ -2917,9 +2965,7 @@ mod tests {
         };
         RENDER_STATE.with(|cell| {
             let mut slot = cell.0.borrow_mut();
-            slot.as_mut()
-                .expect("expected stale RenderState")
-                .hglrc = wnd.hglrc as usize;
+            slot.as_mut().expect("expected stale RenderState").hglrc = wnd.hglrc as usize;
         });
         let wgl_ctx = resolve_wgl_symbols()
             .expect("resolve WGL symbols")
@@ -2935,9 +2981,18 @@ mod tests {
         assert!(!has_live_session());
 
         unsafe {
-            assert!(gl.is_buffer(host_buf1), "host buffer 1 must survive idle stop cleanup");
-            assert!(gl.is_buffer(host_buf2), "host buffer 2 must survive idle stop cleanup");
-            assert!(gl.is_texture(host_tex), "host texture must survive idle stop cleanup");
+            assert!(
+                gl.is_buffer(host_buf1),
+                "host buffer 1 must survive idle stop cleanup"
+            );
+            assert!(
+                gl.is_buffer(host_buf2),
+                "host buffer 2 must survive idle stop cleanup"
+            );
+            assert!(
+                gl.is_texture(host_tex),
+                "host texture must survive idle stop cleanup"
+            );
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -2994,10 +3049,16 @@ mod tests {
             .filter(|r| matches!(r, Err(Error::AlreadyInstalled)))
             .count();
         assert_eq!(ok_count, 1, "exactly one concurrent install must succeed");
-        assert_eq!(already_count, 5, "all other concurrent installs must get AlreadyInstalled");
+        assert_eq!(
+            already_count, 5,
+            "all other concurrent installs must get AlreadyInstalled"
+        );
         assert!(crate::is_installed());
 
-        wait_until(|| total_cb_calls.load(Ordering::Acquire) >= 3, "callback invocations");
+        wait_until(
+            || total_cb_calls.load(Ordering::Acquire) >= 3,
+            "callback invocations",
+        );
 
         let stop_barrier = Arc::new(std::sync::Barrier::new(6));
         let mut stoppers = Vec::new();
@@ -3044,7 +3105,10 @@ mod tests {
 
         let in_init_bg = Arc::clone(&in_init);
         let stopper = std::thread::spawn(move || {
-            wait_until(|| in_init_bg.load(Ordering::Acquire), "render thread inside init");
+            wait_until(
+                || in_init_bg.load(Ordering::Acquire),
+                "render thread inside init",
+            );
             crate::stop()
         });
 
@@ -3054,7 +3118,11 @@ mod tests {
             .expect("join stopper")
             .expect("stop racing presenter init must succeed cleanly");
 
-        assert_eq!(cb_calls.load(Ordering::Acquire), 0, "callback must not run once Stopping");
+        assert_eq!(
+            cb_calls.load(Ordering::Acquire),
+            0,
+            "callback must not run once Stopping"
+        );
         RENDER_STATE.with(|cell| {
             assert!(
                 cell.0.borrow().is_none(),
@@ -3086,7 +3154,10 @@ mod tests {
 
         let in_cb_bg = Arc::clone(&in_cb);
         let stopper = std::thread::spawn(move || {
-            wait_until(|| in_cb_bg.load(Ordering::Acquire), "render thread inside callback");
+            wait_until(
+                || in_cb_bg.load(Ordering::Acquire),
+                "render thread inside callback",
+            );
             crate::stop()
         });
 
@@ -3112,9 +3183,7 @@ mod tests {
     fn menu_input_capture_key_toggle_cursor_and_wndproc_restore() {
         use std::sync::atomic::AtomicIsize;
         use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            VK_INSERT, VK_SHIFT,
-        };
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_INSERT, VK_SHIFT};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             DefWindowProcW, GWLP_WNDPROC, GetCursor, GetWindowLongPtrW, HTCAPTION, HTCLIENT,
             IDC_IBEAM, LoadCursorW, SendMessageW, SetCursor, SetWindowLongPtrW, WM_CHAR, WM_INPUT,
@@ -3217,11 +3286,8 @@ mod tests {
             menu_open_cb.store(menu_open, Ordering::Release);
 
             // Always draw a bright blue canvas background rectangle.
-            ctx.canvas().rect_filled(
-                [10.0, 10.0],
-                [260.0, 200.0],
-                Color::rgba8(0, 0, 255, 255),
-            );
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [260.0, 200.0], Color::rgba8(0, 0, 255, 255));
 
             if menu_open {
                 let mut text = typed_text_cb.lock().unwrap();
@@ -3292,7 +3358,12 @@ mod tests {
 
         // Send Right Shift (scancode 0x36) + INSERT press and repeat -> delivered via key_events().
         unsafe {
-            SendMessageW(wnd.hwnd, WM_KEYDOWN, usize::from(VK_SHIFT), (0x36 << 16) as isize);
+            SendMessageW(
+                wnd.hwnd,
+                WM_KEYDOWN,
+                usize::from(VK_SHIFT),
+                (0x36 << 16) as isize,
+            );
             SendMessageW(wnd.hwnd, WM_KEYDOWN, usize::from(VK_INSERT), 0);
             SendMessageW(wnd.hwnd, WM_KEYDOWN, usize::from(VK_INSERT), 1isize << 30);
         }
@@ -3345,7 +3416,10 @@ mod tests {
             let cur_res =
                 SendMessageW(wnd.hwnd, WM_SETCURSOR, wnd.hwnd as usize, HTCLIENT as isize);
             assert_eq!(cur_res, 1);
-            assert!(!GetCursor().is_null(), "WM_SETCURSOR must set a visible OS cursor");
+            assert!(
+                !GetCursor().is_null(),
+                "WM_SETCURSOR must set a visible OS cursor"
+            );
         }
         // Hover frame updates MousePos; ImGui trickles the subsequent wheel events to the next frame.
         assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
@@ -3367,7 +3441,12 @@ mod tests {
 
         // Non-client WM_SETCURSOR still passes through to host.
         unsafe {
-            SendMessageW(wnd.hwnd, WM_SETCURSOR, wnd.hwnd as usize, HTCAPTION as isize);
+            SendMessageW(
+                wnd.hwnd,
+                WM_SETCURSOR,
+                wnd.hwnd as usize,
+                HTCAPTION as isize,
+            );
         }
         assert_eq!(
             HOST_COUNTS.set_cursor.load(Ordering::Acquire),

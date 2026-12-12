@@ -118,8 +118,9 @@ impl SwapchainState {
                 .format(surface_format.format)
                 .subresource_range(color_range());
             views.push(unsafe { device.create_image_view(&view_info, None)? });
-            render_finished
-                .push(unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? });
+            render_finished.push(unsafe {
+                device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+            });
         }
 
         Ok(Self {
@@ -132,11 +133,7 @@ impl SwapchainState {
         })
     }
 
-    unsafe fn destroy(
-        self,
-        device: &ash::Device,
-        swapchain_loader: &ash::khr::swapchain::Device,
-    ) {
+    unsafe fn destroy(self, device: &ash::Device, swapchain_loader: &ash::khr::swapchain::Device) {
         unsafe {
             for sem in self.render_finished {
                 device.destroy_semaphore(sem, None);
@@ -323,7 +320,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut image_available = Vec::new();
         let mut in_flight = Vec::new();
         for _ in 0..2 {
-            image_available.push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+            image_available
+                .push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
             in_flight.push(device.create_fence(
                 &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
                 None,

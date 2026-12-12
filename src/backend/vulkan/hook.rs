@@ -31,19 +31,19 @@ type VkCreateDeviceFn = unsafe extern "system" fn(
 type VkDestroyDeviceFn =
     unsafe extern "system" fn(vk::Device, *const vk::AllocationCallbacks<'static>);
 type VkGetDeviceQueueFn = unsafe extern "system" fn(vk::Device, u32, u32, *mut vk::Queue);
-type VkGetDeviceQueue2Fn = unsafe extern "system" fn(
-    vk::Device,
-    *const vk::DeviceQueueInfo2<'static>,
-    *mut vk::Queue,
-);
+type VkGetDeviceQueue2Fn =
+    unsafe extern "system" fn(vk::Device, *const vk::DeviceQueueInfo2<'static>, *mut vk::Queue);
 type VkCreateWin32SurfaceKhrFn = unsafe extern "system" fn(
     vk::Instance,
     *const vk::Win32SurfaceCreateInfoKHR<'static>,
     *const vk::AllocationCallbacks<'static>,
     *mut vk::SurfaceKHR,
 ) -> vk::Result;
-type VkDestroySurfaceKhrFn =
-    unsafe extern "system" fn(vk::Instance, vk::SurfaceKHR, *const vk::AllocationCallbacks<'static>);
+type VkDestroySurfaceKhrFn = unsafe extern "system" fn(
+    vk::Instance,
+    vk::SurfaceKHR,
+    *const vk::AllocationCallbacks<'static>,
+);
 type VkCreateSwapchainKhrFn = unsafe extern "system" fn(
     vk::Device,
     *const vk::SwapchainCreateInfoKHR<'static>,
@@ -61,11 +61,8 @@ type VkGetSwapchainImagesKhrFn =
     unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *mut u32, *mut vk::Image) -> vk::Result;
 type VkGetPhysicalDevicePropertiesFn =
     unsafe extern "system" fn(vk::PhysicalDevice, *mut vk::PhysicalDeviceProperties);
-type VkGetPhysicalDeviceQueueFamilyPropertiesFn = unsafe extern "system" fn(
-    vk::PhysicalDevice,
-    *mut u32,
-    *mut vk::QueueFamilyProperties,
-);
+type VkGetPhysicalDeviceQueueFamilyPropertiesFn =
+    unsafe extern "system" fn(vk::PhysicalDevice, *mut u32, *mut vk::QueueFamilyProperties);
 
 const HWND_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -345,9 +342,8 @@ fn load_vulkan_entry() -> Result<LoadedVulkan, Error> {
     let get_inst_sym =
         unsafe { GetProcAddress(vulkan_dll, c"vkGetInstanceProcAddr".as_ptr().cast()) }
             .ok_or(Error::UnsupportedBackend)?;
-    let get_dev_sym =
-        unsafe { GetProcAddress(vulkan_dll, c"vkGetDeviceProcAddr".as_ptr().cast()) }
-            .ok_or(Error::UnsupportedBackend)?;
+    let get_dev_sym = unsafe { GetProcAddress(vulkan_dll, c"vkGetDeviceProcAddr".as_ptr().cast()) }
+        .ok_or(Error::UnsupportedBackend)?;
 
     let get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr =
         unsafe { std::mem::transmute(get_inst_sym) };
@@ -401,8 +397,8 @@ fn probe_vulkan_targets() -> Result<VulkanTargets, Error> {
         .application_name(c"render-bridge")
         .api_version(api_version);
 
-    let available_exts = unsafe { loaded.entry.enumerate_instance_extension_properties(None) }
-        .unwrap_or_default();
+    let available_exts =
+        unsafe { loaded.entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
     let has_ext = |name: &CStr| {
         available_exts
             .iter()
@@ -458,8 +454,8 @@ fn probe_with_instance(
         else {
             continue;
         };
-        let exts = unsafe { instance.enumerate_device_extension_properties(pd) }
-            .unwrap_or_default();
+        let exts =
+            unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let has_swapchain = exts
             .iter()
             .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == c"VK_KHR_swapchain" });
@@ -480,7 +476,8 @@ fn probe_with_instance(
         return Err((module, Error::UnsupportedBackend));
     }
     ranked.sort_by_key(|(rank, _)| *rank);
-    let physical_devices: Vec<HelperPhysicalDevice> = ranked.into_iter().map(|(_, pd)| pd).collect();
+    let physical_devices: Vec<HelperPhysicalDevice> =
+        ranked.into_iter().map(|(_, pd)| pd).collect();
     let default_pd = &physical_devices[0];
 
     // Create a short-lived dummy device to resolve ICD/layer device-level entry points.
@@ -664,7 +661,10 @@ fn build_hook_entry(targets: &VulkanTargets) -> Result<HookEntry, Error> {
     store_opt_trampoline(&ORIGINAL_GET_DEVICE_QUEUE, get_device_queue.as_ref());
     store_opt_trampoline(&ORIGINAL_GET_DEVICE_QUEUE2, get_device_queue2.as_ref());
     store_opt_trampoline(&ORIGINAL_CREATE_DEVICE, create_device.as_ref());
-    store_opt_trampoline(&ORIGINAL_CREATE_WIN32_SURFACE, create_win32_surface.as_ref());
+    store_opt_trampoline(
+        &ORIGINAL_CREATE_WIN32_SURFACE,
+        create_win32_surface.as_ref(),
+    );
     store_opt_trampoline(&ORIGINAL_DESTROY_SURFACE, destroy_surface.as_ref());
 
     Ok(HookEntry {
@@ -905,7 +905,9 @@ fn build_vulkan_init(
 ) -> Result<VulkanInit, String> {
     let (device_info, queue_info) = with_registry(|reg| {
         (
-            reg.devices.get(&(swap_info.device.as_raw() as usize)).cloned(),
+            reg.devices
+                .get(&(swap_info.device.as_raw() as usize))
+                .cloned(),
             reg.queues.get(&(queue.as_raw() as usize)).copied(),
         )
     });
@@ -1124,18 +1126,17 @@ fn on_queue_present(queue: vk::Queue, present_info: &vk::PresentInfoKHR<'_>) -> 
 
     let swapchain = unsafe { *present_info.p_swapchains };
     let image_index = unsafe { *present_info.p_image_indices } as usize;
-    let wait_semaphores: &[vk::Semaphore] = if present_info.wait_semaphore_count > 0
-        && !present_info.p_wait_semaphores.is_null()
-    {
-        unsafe {
-            std::slice::from_raw_parts(
-                present_info.p_wait_semaphores,
-                present_info.wait_semaphore_count as usize,
-            )
-        }
-    } else {
-        &[]
-    };
+    let wait_semaphores: &[vk::Semaphore] =
+        if present_info.wait_semaphore_count > 0 && !present_info.p_wait_semaphores.is_null() {
+            unsafe {
+                std::slice::from_raw_parts(
+                    present_info.p_wait_semaphores,
+                    present_info.wait_semaphore_count as usize,
+                )
+            }
+        } else {
+            &[]
+        };
 
     let swap_info = with_registry(|reg| {
         if let Some(info) = reg.swapchains.get(&swapchain.as_raw()).cloned() {
@@ -1154,7 +1155,10 @@ fn on_queue_present(queue: vk::Queue, present_info: &vk::PresentInfoKHR<'_>) -> 
     if swap_info.extent.width == 0 || swap_info.extent.height == 0 {
         return PresentOutcome::Passthrough;
     }
-    let viewport = [swap_info.extent.width as f32, swap_info.extent.height as f32];
+    let viewport = [
+        swap_info.extent.width as f32,
+        swap_info.extent.height as f32,
+    ];
 
     let generation = state::session_generation();
     let device_epoch = DEVICE_EPOCH.load(Ordering::Acquire);
@@ -1382,7 +1386,8 @@ fn has_dynamic_rendering_feature(create_info: &vk::DeviceCreateInfo<'_>) -> bool
                 }
             }
             vk::StructureType::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES => {
-                let dr = unsafe { &*(ptr as *const vk::PhysicalDeviceDynamicRenderingFeatures<'_>) };
+                let dr =
+                    unsafe { &*(ptr as *const vk::PhysicalDeviceDynamicRenderingFeatures<'_>) };
                 if dr.dynamic_rendering != vk::FALSE {
                     return true;
                 }
@@ -1582,9 +1587,7 @@ unsafe extern "system" fn vk_create_swapchain_detour(
             let info = unsafe { &*p_create_info };
             let swapchain = unsafe { *p_swapchain };
             if !effective_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
-                log::warn!(
-                    "skipping Vulkan swapchain without VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT"
-                );
+                log::warn!("skipping Vulkan swapchain without VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT");
                 with_registry(|reg| {
                     reg.recreation_requested.insert(swapchain.as_raw());
                 });
@@ -1599,8 +1602,8 @@ unsafe extern "system" fn vk_create_swapchain_detour(
             };
             let surface_hwnd =
                 with_registry(|reg| reg.surfaces.get(&info.surface.as_raw()).copied());
-            let hwnd = surface_hwnd
-                .or_else(|| find_process_window(info.image_extent).map(|h| h as usize));
+            let hwnd =
+                surface_hwnd.or_else(|| find_process_window(info.image_extent).map(|h| h as usize));
             let last_hwnd_probe = hwnd.is_none().then(Instant::now);
             let id = NEXT_SWAPCHAIN_ID.fetch_add(1, Ordering::Relaxed);
             with_registry(|reg| {
@@ -1677,9 +1680,9 @@ unsafe extern "system" fn vk_queue_present_detour(
             modified.p_wait_semaphores = &sem;
             unsafe { original(queue, &modified) }
         }
-        PresentOutcome::Passthrough | PresentOutcome::RequestRecreate => {
-            unsafe { original(queue, p_present_info) }
-        }
+        PresentOutcome::Passthrough | PresentOutcome::RequestRecreate => unsafe {
+            original(queue, p_present_info)
+        },
     };
 
     if state::lifecycle_state() == state::LifecycleState::Stopping {
@@ -1732,11 +1735,8 @@ mod tests {
         crate::install(move |ctx| {
             frames_cb.fetch_add(1, Ordering::AcqRel);
             *vp_cb.lock().unwrap() = ctx.viewport();
-            ctx.canvas().rect_filled(
-                [10.0, 10.0],
-                [110.0, 110.0],
-                Color::rgba8(255, 0, 255, 255),
-            );
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [110.0, 110.0], Color::rgba8(255, 0, 255, 255));
             ctx.menu(|ui| {
                 ui.window("Hooked Vk")
                     .position([140.0, 10.0], dear_imgui_rs::Condition::Always)
@@ -1784,7 +1784,9 @@ mod tests {
         // Resize recreates swapchain and updates viewport seamlessly.
         vk_ctx.resize(500, 360);
         let (idx2, sem2) = vk_ctx.acquire_and_clear();
-        vk_ctx.present(idx2, sem2).expect("hooked present after resize");
+        vk_ctx
+            .present(idx2, sem2)
+            .expect("hooked present after resize");
         assert_eq!(frames.load(Ordering::Acquire), 2);
         assert_eq!(*last_viewport.lock().unwrap(), [500.0, 360.0]);
 
@@ -1820,9 +1822,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let vk_dll = unsafe {
-            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
-                c"vulkan-1.dll".as_ptr().cast(),
-            )
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(c"vulkan-1.dll".as_ptr().cast())
         };
         assert!(!vk_dll.is_null(), "LoadLibraryA(vulkan-1.dll) failed");
 
@@ -1845,7 +1845,11 @@ mod tests {
         vk_ctx.swap_window(&mut second);
         let (idx, sem) = vk_ctx.acquire_and_clear();
         vk_ctx.present(idx, sem).expect("present window 2");
-        assert_eq!(frames.load(Ordering::Acquire), 1, "window 2 must not take the overlay");
+        assert_eq!(
+            frames.load(Ordering::Acquire),
+            1,
+            "window 2 must not take the overlay"
+        );
         vk_ctx.swap_window(&mut second);
 
         let (idx, sem) = vk_ctx.acquire_and_clear();
@@ -1855,7 +1859,9 @@ mod tests {
         // Recreating the bound swapchain (destroy + create) still moves the overlay along.
         vk_ctx.resize(400, 300);
         let (idx, sem) = vk_ctx.acquire_and_clear();
-        vk_ctx.present(idx, sem).expect("present window 1 after resize");
+        vk_ctx
+            .present(idx, sem)
+            .expect("present window 1 after resize");
         assert_eq!(frames.load(Ordering::Acquire), 3);
 
         crate::stop().expect("stop");
@@ -1888,7 +1894,9 @@ mod tests {
 
         // Frame 1 panics inside callback -> contained, host present still succeeds.
         let (idx1, sem1) = vk_ctx.acquire_and_clear();
-        vk_ctx.present(idx1, sem1).expect("present after callback panic");
+        vk_ctx
+            .present(idx1, sem1)
+            .expect("present after callback panic");
         assert_eq!(ok_frames.load(Ordering::Acquire), 0);
 
         // Frame 2 recovers and renders normally.
@@ -1939,9 +1947,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let vk_dll = unsafe {
-            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
-                c"vulkan-1.dll".as_ptr().cast(),
-            )
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(c"vulkan-1.dll".as_ptr().cast())
         };
         assert!(!vk_dll.is_null(), "LoadLibraryA(vulkan-1.dll) failed");
 
@@ -1951,11 +1957,8 @@ mod tests {
         // Early install: hooks are active before surface/device/queue/swapchain creation.
         crate::install(move |ctx| {
             frames_cb.fetch_add(1, Ordering::AcqRel);
-            ctx.canvas().rect_filled(
-                [10.0, 10.0],
-                [90.0, 90.0],
-                Color::rgba8(0, 255, 255, 255),
-            );
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [90.0, 90.0], Color::rgba8(0, 255, 255, 255));
         })
         .expect("early install");
 
@@ -1979,9 +1982,12 @@ mod tests {
                 windows_sys::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
             )
         };
-        let def_wndproc = windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW
-            as *const () as usize as isize;
-        assert_ne!(cur_wndproc, def_wndproc, "WndProc should be subclassed via surface hook");
+        let def_wndproc = windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW as *const ()
+            as usize as isize;
+        assert_ne!(
+            cur_wndproc, def_wndproc,
+            "WndProc should be subclassed via surface hook"
+        );
 
         // Destroying an unrelated auxiliary VkDevice must not bump DEVICE_EPOCH or drop the live session.
         let epoch_before = DEVICE_EPOCH.load(Ordering::Acquire);
@@ -1989,8 +1995,8 @@ mod tests {
         let q_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(vk_ctx.queue_family)
             .queue_priorities(&prio);
-        let aux_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(std::slice::from_ref(&q_info));
+        let aux_info =
+            vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&q_info));
         let aux_device = unsafe {
             vk_ctx
                 .instance
@@ -2042,7 +2048,9 @@ mod tests {
                 for view in vk_ctx.views.drain(..) {
                     vk_ctx.device.destroy_image_view(view, None);
                 }
-                vk_ctx.swapchain_loader.destroy_swapchain(vk_ctx.swapchain, None);
+                vk_ctx
+                    .swapchain_loader
+                    .destroy_swapchain(vk_ctx.swapchain, None);
                 vk_ctx.swapchain = vk::SwapchainKHR::null();
             }
             let blit_info = vk::SwapchainCreateInfoKHR::default()
@@ -2058,12 +2066,8 @@ mod tests {
                 .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
                 .present_mode(vk::PresentModeKHR::FIFO)
                 .clipped(true);
-            let blit_sc = unsafe {
-                vk_ctx
-                    .swapchain_loader
-                    .create_swapchain(&blit_info, None)
-            }
-            .expect("create TRANSFER_DST-only swapchain");
+            let blit_sc = unsafe { vk_ctx.swapchain_loader.create_swapchain(&blit_info, None) }
+                .expect("create TRANSFER_DST-only swapchain");
             let tracked = with_registry(|reg| reg.swapchains.contains_key(&blit_sc.as_raw()));
             assert!(
                 tracked,
@@ -2213,11 +2217,8 @@ mod tests {
         let frames_cb = Arc::clone(&frames);
         crate::install(move |ctx| {
             frames_cb.fetch_add(1, Ordering::AcqRel);
-            ctx.canvas().rect_filled(
-                [10.0, 10.0],
-                [100.0, 100.0],
-                Color::rgba8(255, 0, 255, 255),
-            );
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [100.0, 100.0], Color::rgba8(255, 0, 255, 255));
         })
         .expect("install");
 
@@ -2235,7 +2236,9 @@ mod tests {
         // Switch swapchain format to UNORM -> forces full presenter rebuild in on_queue_present.
         vk_ctx.recreate_swapchain_with_format(vk::Format::B8G8R8A8_UNORM);
         let (idx2, sem2) = vk_ctx.acquire_and_clear();
-        vk_ctx.present(idx2, sem2).expect("UNORM present after format switch");
+        vk_ctx
+            .present(idx2, sem2)
+            .expect("UNORM present after format switch");
         assert_eq!(frames.load(Ordering::Acquire), 2);
         let px2 = vk_ctx.read_pixel(idx2, 50, 50);
         assert!(
@@ -2340,11 +2343,8 @@ mod tests {
         let frames_cb = Arc::clone(&frames);
         crate::install(move |ctx| {
             frames_cb.fetch_add(1, Ordering::AcqRel);
-            ctx.canvas().rect_filled(
-                [10.0, 10.0],
-                [80.0, 80.0],
-                Color::rgba8(0, 128, 255, 255),
-            );
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [80.0, 80.0], Color::rgba8(0, 128, 255, 255));
         })
         .expect("install");
         vk_ctx.recreate_swapchain();
@@ -2363,7 +2363,9 @@ mod tests {
 
         // First present hits lease conflict and caches FailedInit::LeaseConflict.
         let (idx1, sem1) = vk_ctx.acquire_and_clear();
-        vk_ctx.present(idx1, sem1).expect("present during lease conflict");
+        vk_ctx
+            .present(idx1, sem1)
+            .expect("present during lease conflict");
         assert_eq!(frames.load(Ordering::Acquire), 0);
 
         // Release lease and bump shared IMGUI_RETRY_EPOCH -> next present must recover and render.
@@ -2371,7 +2373,9 @@ mod tests {
         holder.join().unwrap();
 
         let (idx2, sem2) = vk_ctx.acquire_and_clear();
-        vk_ctx.present(idx2, sem2).expect("present after lease release");
+        vk_ctx
+            .present(idx2, sem2)
+            .expect("present after lease release");
         assert_eq!(frames.load(Ordering::Acquire), 1);
 
         crate::stop().expect("stop");
@@ -2563,7 +2567,9 @@ mod tests {
             // Frame 1 observes Stopping mid-callback: presenter skips GPU submit & semaphore wait,
             // leaving clear background (~26,26,26) and cleaning up cleanly before stop() returns.
             let (idx1, sem1) = vk_ctx.acquire_and_clear();
-            vk_ctx.present(idx1, sem1).expect("frame 1 present during stop");
+            vk_ctx
+                .present(idx1, sem1)
+                .expect("frame 1 present during stop");
             let px1 = vk_ctx.read_pixel(idx1, 50, 50);
             assert!(
                 px1[0] < 60 && px1[1] < 60 && px1[2] < 60,
@@ -2584,18 +2590,13 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let vk_dll = unsafe {
-            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
-                c"vulkan-1.dll".as_ptr().cast(),
-            )
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(c"vulkan-1.dll".as_ptr().cast())
         };
         assert!(!vk_dll.is_null(), "LoadLibraryA(vulkan-1.dll) failed");
 
         crate::install(|ctx| {
-            ctx.canvas().rect_filled(
-                [10.0, 10.0],
-                [90.0, 90.0],
-                Color::rgba8(0, 255, 0, 255),
-            );
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [90.0, 90.0], Color::rgba8(0, 255, 0, 255));
         })
         .expect("install");
 
@@ -2633,9 +2634,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let vk_dll = unsafe {
-            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(
-                c"vulkan-1.dll".as_ptr().cast(),
-            )
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(c"vulkan-1.dll".as_ptr().cast())
         };
         assert!(!vk_dll.is_null(), "LoadLibraryA(vulkan-1.dll) failed");
 
@@ -2657,11 +2656,8 @@ mod tests {
         let frames_cb = Arc::clone(&frames);
         crate::install(move |ctx| {
             frames_cb.fetch_add(1, Ordering::AcqRel);
-            ctx.canvas().rect_filled(
-                [10.0, 10.0],
-                [80.0, 80.0],
-                Color::rgba8(0, 255, 0, 255),
-            );
+            ctx.canvas()
+                .rect_filled([10.0, 10.0], [80.0, 80.0], Color::rgba8(0, 255, 0, 255));
         })
         .expect("early install");
 
@@ -2673,8 +2669,8 @@ mod tests {
         let q_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(vk_ctx.queue_family)
             .queue_priorities(&prio);
-        let no_dr_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(std::slice::from_ref(&q_info));
+        let no_dr_info =
+            vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&q_info));
         let no_dr_device = unsafe {
             vk_ctx
                 .instance

@@ -15,7 +15,10 @@ fn install_returns_unsupported_backend_without_graphics_dlls() {
     );
 
     let err = install(|_ctx| {}).expect_err("install must fail when no graphics DLL is loaded");
-    assert!(matches!(err, Error::UnsupportedBackend), "unexpected error: {err:?}");
+    assert!(
+        matches!(err, Error::UnsupportedBackend),
+        "unexpected error: {err:?}"
+    );
     assert!(!is_installed());
     stop().expect("stop after failed install should be a no-op");
 }
