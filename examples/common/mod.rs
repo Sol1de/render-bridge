@@ -1,4 +1,4 @@
-//! Helpers shared by the REN-7 `injector` and `inject_payload` examples.
+//! Helpers shared by the `injector` and `inject_payload` examples.
 
 use std::time::{Duration, Instant};
 

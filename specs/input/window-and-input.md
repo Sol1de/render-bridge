@@ -43,7 +43,7 @@ To keep `render-bridge` **100% independent of Minecraft and GLFW**:
 - **Handled by `render-bridge` (generic Win32)**:
   - blocks `WM_INPUT` and mouse messages in `WndProc` while `menu_open == true`;
   - handles `WM_SETCURSOR` (when in `HTCLIENT`) while `menu_open == true` to display the Windows cursor matching ImGui's active cursor (`IDC_ARROW`, `IDC_IBEAM`, etc.) without letting the host hide it on that message.
-- **Handled by the consuming client (e.g. Minecraft client in `REN-8`)**:
+- **Handled by the consuming client (e.g. Minecraft client in)**:
   - when the host application actively locks/re-captures the mouse every frame (as Minecraft does via GLFW `GLFW_CURSOR_DISABLED` + `ClipCursor`), the **client** — when toggling `menu_open` — asks the host/game to release and later re-acquire the cursor (normal cursor mode via the game / `mc-bridge`).
 
 This keeps `render-bridge` completely free of GLFW coupling while preventing Minecraft from recapturing the cursor on the next frame.

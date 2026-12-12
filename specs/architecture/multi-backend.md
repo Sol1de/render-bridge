@@ -27,7 +27,7 @@ src/
     │   ├── mod.rs         # OpenGL presenter lifecycle
     │   ├── hook.rs        # Detour on opengl32.dll!wglSwapBuffers
     │   └── gl_state.rs    # RAII OpenGL state save/restore guard
-    └── vulkan/            # (Future — REN-9, gated behind `vulkan` feature)
+    └── vulkan/            # (Future, gated behind `vulkan` feature)
 ```
 
 ---

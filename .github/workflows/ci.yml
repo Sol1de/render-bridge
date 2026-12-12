@@ -39,7 +39,7 @@ jobs:
         run: ./.github/scripts/install-mesa.ps1 -BuildProfile '${{ matrix.profile }}'
       - name: Lint, test, document and package
         run: ./.github/scripts/validate.ps1 -BuildProfile '${{ matrix.profile }}'
-      - name: Injected OpenGL host (REN-7)
+      - name: Injected OpenGL host
         run: ./.github/scripts/opengl-host.ps1 -BuildProfile '${{ matrix.profile }}'
       - name: Upload injection log
         if: always()

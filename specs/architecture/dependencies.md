@@ -37,4 +37,4 @@ opengl = ["dep:dear-imgui-glow", "dep:glow"]
 ## Platform Target
 
 - The crate targets Windows x86_64 (`#[cfg(target_os = "windows")]`).
-- The OpenGL validation test application (`REN-7`) lives under `examples/` (with its own `dev-dependencies` such as `glutin`/`winit` or raw Win32 so regular crate dependencies stay clean).
+- The OpenGL validation test application lives under `examples/` (with its own `dev-dependencies` such as `glutin`/`winit` or raw Win32 so regular crate dependencies stay clean).

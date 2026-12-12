@@ -1,4 +1,4 @@
-# Vulkan Presenter (`REN-9`)
+# Vulkan Presenter
 
 > **Status:** implemented behind the optional `vulkan` Cargo feature (`--features vulkan`).
 

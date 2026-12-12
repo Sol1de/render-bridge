@@ -1,4 +1,4 @@
-//! Minimal OpenGL host for REN-7: a plain Win32 + WGL 3.2 core app that knows nothing about
+//! Minimal OpenGL host: a plain Win32 + WGL 3.2 core app that knows nothing about
 //! `render-bridge`. It clears and presents frames (`SwapBuffers`, like GLFW/LWJGL) until its
 //! window is closed. `injector` launches it by default and injects `inject_payload.dll` into it.
 

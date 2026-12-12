@@ -3322,7 +3322,7 @@ mod tests {
                         ui.is_mouse_down(dear_imgui_rs::MouseButton::Left),
                         Ordering::Release,
                     );
-                    ui.window("REN-6 Menu")
+                    ui.window("Menu")
                         .position([20.0, 20.0], dear_imgui_rs::Condition::Always)
                         .size([220.0, 160.0], dear_imgui_rs::Condition::Always)
                         .build(|| {

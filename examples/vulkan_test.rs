@@ -1,4 +1,4 @@
-//! Minimal Vulkan 1.3 dynamic-rendering host for REN-9: a plain Win32 + Vulkan app that knows
+//! Minimal Vulkan 1.3 dynamic-rendering host for: a plain Win32 + Vulkan app that knows
 //! nothing about `render-bridge`. It clears and presents frames (`vkQueuePresentKHR`) until its
 //! window is closed. `injector` can launch it and inject `inject_payload.dll` into it.
 

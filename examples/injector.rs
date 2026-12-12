@@ -1,4 +1,4 @@
-//! REN-7 injector: launches an OpenGL host and injects `inject_payload.dll` into it
+//! injector: launches an OpenGL host and injects `inject_payload.dll` into it
 //! with `CreateRemoteThread(LoadLibraryW)`, the way a client DLL is loaded in production.
 //!
 //! ```text
@@ -46,11 +46,11 @@ const RUNS: usize = 2;
 fn main() -> ExitCode {
     match run() {
         Ok(true) => {
-            println!("REN-7: ALL RUNS PASSED");
+            println!("ALL RUNS PASSED");
             ExitCode::SUCCESS
         }
         Ok(false) => {
-            println!("REN-7: FAILED (see log above)");
+            println!("FAILED (see log above)");
             ExitCode::FAILURE
         }
         Err(err) => {

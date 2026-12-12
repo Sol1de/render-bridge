@@ -1,4 +1,4 @@
-//! REN-7 payload DLL, injected into a real OpenGL host by `injector` (see `examples/injector.rs`).
+//! payload DLL, injected into a real OpenGL host by `injector` (see `examples/injector.rs`).
 //!
 //! `DllMain` only spawns a worker thread (install() must never run under the loader lock).
 //! The worker drives the full lifecycle against the host window — display, resize, menu
@@ -148,7 +148,7 @@ fn frame(ctx: &mut FrameContext<'_>, menu_open: &mut bool) {
         ctx.menu(|ui| {
             let _bg = ui.push_style_color(StyleColor::WindowBg, [0.0, 1.0, 1.0, 1.0]);
             let _text = ui.push_style_color(StyleColor::Text, [0.0, 0.0, 0.0, 1.0]);
-            ui.window("render-bridge REN-7")
+            ui.window("render-bridge")
                 .position(menu_pos(h), Condition::Always)
                 .size(MENU_SIZE, Condition::Always)
                 .build(|| {
