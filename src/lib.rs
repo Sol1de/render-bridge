@@ -187,7 +187,12 @@ mod tests {
     fn color_constructors() {
         assert_eq!(
             Color::rgba_f32(0.5, 0.25, 0.75, 1.0),
-            Color { r: 0.5, g: 0.25, b: 0.75, a: 1.0 }
+            Color {
+                r: 0.5,
+                g: 0.25,
+                b: 0.75,
+                a: 1.0
+            }
         );
         let white = Color::rgba8(255, 0, 255, 255);
         assert_eq!(white, Color::rgba_f32(1.0, 0.0, 1.0, 1.0));
@@ -197,7 +202,9 @@ mod tests {
     fn frame_context_canvas_and_menu() {
         let _lock = IMGUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut imgui_ctx = imgui::Context::create();
-        imgui_ctx.set_ini_filename(None::<&str>).expect("disable ini file");
+        imgui_ctx
+            .set_ini_filename(None::<&str>)
+            .expect("disable ini file");
         imgui_ctx.io_mut().set_display_size([800.0, 600.0]);
         imgui_ctx.io_mut().set_delta_time(1.0 / 60.0);
         imgui_ctx

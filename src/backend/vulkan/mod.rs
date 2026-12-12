@@ -113,7 +113,10 @@ impl SharedSwapchainResources {
             count += 1;
         }
         if count > 0 {
-            let _ = unsafe { self.device.wait_for_fences(&fences[..count], true, u64::MAX) };
+            let _ = unsafe {
+                self.device
+                    .wait_for_fences(&fences[..count], true, u64::MAX)
+            };
         }
     }
 
@@ -294,7 +297,8 @@ impl VulkanPresenter {
     ) {
         self.pending_image_index = Some(image_index);
         self.pending_wait_semaphores.clear();
-        self.pending_wait_semaphores.extend_from_slice(wait_semaphores);
+        self.pending_wait_semaphores
+            .extend_from_slice(wait_semaphores);
         self.signal_semaphore = None;
     }
 
@@ -345,7 +349,10 @@ impl VulkanPresenter {
             }
         }
         if count > 0 {
-            let _ = unsafe { self.device.wait_for_fences(&fences[..count], true, u64::MAX) };
+            let _ = unsafe {
+                self.device
+                    .wait_for_fences(&fences[..count], true, u64::MAX)
+            };
         }
         for slot in &mut self.frames {
             if slot.fence_in_flight {
@@ -680,11 +687,13 @@ fn destroy_frame_slots(device: &ash::Device, slots: Vec<FrameSlot>) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use ash::vk::Handle;
     use crate::Color;
     use crate::backend::FrameSession;
+    use ash::vk::Handle;
     use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryA,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CS_OWNDC, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
         RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WNDCLASSEXW,
@@ -876,8 +885,7 @@ pub(super) mod tests {
                     .queue_family_index(queue_family)
                     .queue_priorities(&prio);
                 let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
-                let mut f13 =
-                    vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+                let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
                 let dev_info = vk::DeviceCreateInfo::default()
                     .queue_create_infos(std::slice::from_ref(&q_info))
                     .enabled_extension_names(&dev_exts)
@@ -944,7 +952,10 @@ pub(super) mod tests {
             unsafe {
                 assert!(GetClientRect(self.hwnd, &mut rect) != 0);
             }
-            [(rect.right - rect.left) as f32, (rect.bottom - rect.top) as f32]
+            [
+                (rect.right - rect.left) as f32,
+                (rect.bottom - rect.top) as f32,
+            ]
         }
 
         pub(super) fn resize(&mut self, width: i32, height: i32) {
@@ -1082,7 +1093,10 @@ pub(super) mod tests {
         /// Acquires a swapchain image, clears it to (0.1, 0.1, 0.1, 1.0) in PRESENT_SRC_KHR,
         /// and returns `(image_index, host_done_semaphore)`.
         pub(super) fn acquire_and_clear(&self) -> (usize, vk::Semaphore) {
-            (self.acquire_and_clear_impl(Some(self.host_done)), self.host_done)
+            (
+                self.acquire_and_clear_impl(Some(self.host_done)),
+                self.host_done,
+            )
         }
 
         /// Acquires a swapchain image and clears it without signaling a host semaphore
@@ -1194,7 +1208,11 @@ pub(super) mod tests {
             }
         }
 
-        pub(super) fn present(&self, image_index: usize, wait_sem: vk::Semaphore) -> Result<bool, vk::Result> {
+        pub(super) fn present(
+            &self,
+            image_index: usize,
+            wait_sem: vk::Semaphore,
+        ) -> Result<bool, vk::Result> {
             let idx = image_index as u32;
             let info = vk::PresentInfoKHR::default()
                 .wait_semaphores(std::slice::from_ref(&wait_sem))
@@ -1224,8 +1242,8 @@ pub(super) mod tests {
                 let mem_props = self
                     .instance
                     .get_physical_device_memory_properties(self.physical_device);
-                let needed = vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let needed =
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
                 let mem_type = (0..mem_props.memory_type_count)
                     .find(|&i| {
                         (req.memory_type_bits & (1 << i)) != 0
@@ -1310,8 +1328,8 @@ pub(super) mod tests {
                 );
 
                 self.device.end_command_buffer(self.cmd_buf).unwrap();
-                let submit = vk::SubmitInfo::default()
-                    .command_buffers(std::slice::from_ref(&self.cmd_buf));
+                let submit =
+                    vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.cmd_buf));
                 self.device
                     .queue_submit(self.queue, std::slice::from_ref(&submit), self.fence)
                     .unwrap();
@@ -1356,7 +1374,8 @@ pub(super) mod tests {
                     self.device.destroy_image_view(view, None);
                 }
                 if self.swapchain != vk::SwapchainKHR::null() {
-                    self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                    self.swapchain_loader
+                        .destroy_swapchain(self.swapchain, None);
                 }
                 self.device.destroy_semaphore(self.image_avail, None);
                 self.device.destroy_semaphore(self.host_done, None);
@@ -1377,8 +1396,8 @@ pub(super) mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let mut vk_ctx = TestVkContext::new(320, 240);
         let init = vk_ctx.vulkan_init();
-        let mut session =
-            FrameSession::new(|imgui| VulkanPresenter::new(init, imgui)).expect("init Vulkan presenter");
+        let mut session = FrameSession::new(|imgui| VulkanPresenter::new(init, imgui))
+            .expect("init Vulkan presenter");
 
         let size1 = [vk_ctx.extent.width as f32, vk_ctx.extent.height as f32];
         let red = Color::rgba8(255, 0, 0, 255);
@@ -1415,7 +1434,10 @@ pub(super) mod tests {
 
         // Verify pixels before presenting.
         let line_px = vk_ctx.read_pixel(img_idx, 70, 20);
-        assert!(line_px[0] > 200 && line_px[1] < 40 && line_px[2] < 40, "line_px={line_px:?}");
+        assert!(
+            line_px[0] > 200 && line_px[1] < 40 && line_px[2] < 40,
+            "line_px={line_px:?}"
+        );
 
         let rect_edge_px = vk_ctx.read_pixel(img_idx, 60, 51);
         assert!(
@@ -1429,10 +1451,16 @@ pub(super) mod tests {
         );
 
         let blue_px = vk_ctx.read_pixel(img_idx, 160, 80);
-        assert!(blue_px[0] < 40 && blue_px[1] < 40 && blue_px[2] > 200, "blue_px={blue_px:?}");
+        assert!(
+            blue_px[0] < 40 && blue_px[1] < 40 && blue_px[2] > 200,
+            "blue_px={blue_px:?}"
+        );
 
         let covered_px = vk_ctx.read_pixel(img_idx, 200, 80);
-        assert!(covered_px[2] < 100, "menu should cover right half of blue rect: {covered_px:?}");
+        assert!(
+            covered_px[2] < 100,
+            "menu should cover right half of blue rect: {covered_px:?}"
+        );
 
         let text_px = vk_ctx.read_pixels_rgba(img_idx, 20, 138, 80, 22);
         assert!(
@@ -1490,8 +1518,11 @@ pub(super) mod tests {
         session
             .render_frame(size2, &[], |ctx| {
                 assert_eq!(ctx.viewport(), size2);
-                ctx.canvas()
-                    .rect_filled([400.0, 300.0], [520.0, 400.0], Color::rgba8(255, 0, 255, 255));
+                ctx.canvas().rect_filled(
+                    [400.0, 300.0],
+                    [520.0, 400.0],
+                    Color::rgba8(255, 0, 255, 255),
+                );
             })
             .expect("Vulkan resized frame");
         let sig2 = session

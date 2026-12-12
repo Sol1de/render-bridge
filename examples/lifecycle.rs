@@ -14,7 +14,12 @@ fn main() -> Result<(), Error> {
         let dt = ctx.delta_time();
         let canvas = ctx.canvas();
         canvas.line([0.0, 0.0], [w, h], Color::rgba8(255, 80, 80, 255), 1.5);
-        canvas.rect([20.0, 20.0], [180.0, 90.0], Color::rgba8(80, 255, 120, 255), 2.0);
+        canvas.rect(
+            [20.0, 20.0],
+            [180.0, 90.0],
+            Color::rgba8(80, 255, 120, 255),
+            2.0,
+        );
         canvas.rect_filled([24.0, 24.0], [176.0, 86.0], Color::rgba8(0, 0, 0, 140));
         canvas.text(
             [32.0, 42.0],

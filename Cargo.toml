@@ -3,6 +3,18 @@ name = "render-bridge"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+license = "MIT"
+description = "Dear ImGui overlay drawn inside OpenGL or Vulkan applications on Windows x64 by hooking frame presentation"
+repository = "https://github.com/Sol1de/render-bridge"
+documentation = "https://docs.rs/render-bridge"
+keywords = ["imgui", "overlay", "opengl", "vulkan", "windows"]
+categories = ["gui", "rendering"]
+exclude = [".github/"]
+
+# Windows-only crate (compile_error! elsewhere): docs.rs must not build it for Linux.
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
 
 [features]
 default = ["opengl"]

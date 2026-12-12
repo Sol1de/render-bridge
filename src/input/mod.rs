@@ -158,7 +158,10 @@ pub(crate) fn uninstall() -> Result<(), Error> {
 
 pub(crate) fn read_ui_cursor(ui: &dear_imgui_rs::Ui) -> u8 {
     let io = ui.io();
-    if io.config_flags().contains(ConfigFlags::NO_MOUSE_CURSOR_CHANGE) {
+    if io
+        .config_flags()
+        .contains(ConfigFlags::NO_MOUSE_CURSOR_CHANGE)
+    {
         return CURSOR_NO_CHANGE;
     }
     if io.mouse_draw_cursor() {

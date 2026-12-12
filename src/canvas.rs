@@ -47,7 +47,10 @@ impl<'a> Canvas<'a> {
 
     /// Draws a line segment between `from` and `to` in screen pixels.
     pub fn line(&mut self, from: [f32; 2], to: [f32; 2], color: Color, thickness: f32) {
-        if !is_finite_point(from) || !is_finite_point(to) || !thickness.is_finite() || thickness <= 0.0
+        if !is_finite_point(from)
+            || !is_finite_point(to)
+            || !thickness.is_finite()
+            || thickness <= 0.0
         {
             return;
         }
@@ -60,7 +63,10 @@ impl<'a> Canvas<'a> {
 
     /// Draws an unfilled rectangle outline from `min` (top-left) to `max` (bottom-right).
     pub fn rect(&mut self, min: [f32; 2], max: [f32; 2], color: Color, thickness: f32) {
-        if !is_finite_point(min) || !is_finite_point(max) || !thickness.is_finite() || thickness <= 0.0
+        if !is_finite_point(min)
+            || !is_finite_point(max)
+            || !thickness.is_finite()
+            || thickness <= 0.0
         {
             return;
         }
@@ -101,7 +107,8 @@ mod tests {
 
     fn new_headless_imgui() -> dear_imgui_rs::Context {
         let mut ctx = dear_imgui_rs::Context::create();
-        ctx.set_ini_filename(None::<&str>).expect("disable ini file");
+        ctx.set_ini_filename(None::<&str>)
+            .expect("disable ini file");
         ctx.io_mut().set_display_size([320.0, 240.0]);
         ctx.io_mut().set_delta_time(1.0 / 60.0);
         ctx.font_atlas()
@@ -155,7 +162,10 @@ mod tests {
         {
             let rendered = imgui_ctx.render_legacy();
             let draw_lists: Vec<_> = rendered.draw_data().draw_lists().collect();
-            assert!(draw_lists.len() >= 2, "expected background + menu draw lists");
+            assert!(
+                draw_lists.len() >= 2,
+                "expected background + menu draw lists"
+            );
             let bg_colors: Vec<u32> = draw_lists[0].vtx_buffer().iter().map(|v| v.col).collect();
             assert!(bg_colors.contains(&red.to_imgui_u32()));
             assert!(bg_colors.contains(&green.to_imgui_u32()));
