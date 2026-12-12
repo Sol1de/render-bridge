@@ -130,8 +130,8 @@ pub(super) mod tests {
     use windows_sys::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
     use windows_sys::Win32::Graphics::OpenGL::{
         ChoosePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_MAIN_PLANE,
-        PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, wglCreateContext,
-        wglDeleteContext, wglGetProcAddress, wglMakeCurrent,
+        PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, SwapBuffers,
+        wglCreateContext, wglDeleteContext, wglGetProcAddress, wglMakeCurrent,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -382,6 +382,8 @@ pub(super) mod tests {
         ));
 
         wnd.resize(640, 480);
+        // Mesa (CI) resizes the window framebuffer on the next swap, like a real host frame.
+        unsafe { SwapBuffers(wnd.hdc) };
         let size2 = wnd.client_size();
         assert_eq!(size2, [640.0, 480.0]);
         for frame_idx in 0..2 {

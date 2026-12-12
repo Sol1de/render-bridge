@@ -647,7 +647,10 @@ mod tests {
         }
         let orig_ptr = SPY_ORIGINAL.load(Ordering::Acquire);
         let orig: WglSwapBuffersFn = unsafe { std::mem::transmute(orig_ptr) };
-        unsafe { orig(hdc) }
+        // Mesa (CI) returns FALSE for a swap with nothing drawn since the last one: the spy
+        // stands for a host present that succeeds, so detour tests do not depend on the driver.
+        unsafe { orig(hdc) };
+        1
     }
 
     /// Chained inner detour installed *before* `render_bridge::install()` so it acts as
@@ -783,9 +786,20 @@ mod tests {
         // 1) Before explicit install(), wglSwapBuffers calls original directly with no overlay.
         assert!(!crate::is_installed());
         clear_default_framebuffer(&gl, 320, 240);
+        // Read the frame as presented: the back buffer is undefined after the swap (Mesa on CI).
+        let clean = Arc::new(AtomicBool::new(false));
+        let clean_bg = Arc::clone(&clean);
+        spy.set_on_call(move |_hdc| {
+            let gl = load_gl_context().expect("active GL in spy");
+            clean_bg.store(
+                !has_non_background_pixels(&gl, 0, 0, 320, 240),
+                Ordering::Release,
+            );
+        });
         assert_ne!(spy.call_wgl_swap(wnd.hdc), 0);
+        spy.clear_on_call();
         assert_eq!(spy.calls(), 1);
-        assert!(!has_non_background_pixels(&gl, 0, 0, 320, 240));
+        assert!(clean.load(Ordering::Acquire));
 
         // Clear backbuffer first, then configure distinctive host GL state before snapshotting.
         clear_default_framebuffer(&gl, 320, 240);
@@ -1092,9 +1106,8 @@ mod tests {
             let wnd = TestGlContext::new(320, 240);
             let wgl_swap_buffers = wgl_swap_buffers_fn();
             while !stop_render_bg.load(Ordering::Acquire) {
-                unsafe {
-                    assert_ne!(wgl_swap_buffers(wnd.hdc), 0);
-                }
+                // Frame pump only: Mesa (CI) returns FALSE when nothing was drawn.
+                unsafe { wgl_swap_buffers(wnd.hdc) };
                 swap_count_bg.fetch_add(1, Ordering::AcqRel);
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -2435,7 +2448,12 @@ mod tests {
         // handle and writing TRACKED_HGLRC right after real wglDeleteContext succeeds.
         static INNER_DELETE_ORIG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
         static SIMULATE_RECYCLE_FOR: AtomicUsize = AtomicUsize::new(0);
+        // Mesa (CI) deletes a context current on another thread instead of failing: force it.
+        static SIMULATE_DELETE_FAILURE: AtomicBool = AtomicBool::new(false);
         unsafe extern "system" fn inner_delete_spy(hglrc: *mut c_void) -> BOOL {
+            if SIMULATE_DELETE_FAILURE.load(Ordering::Acquire) {
+                return 0;
+            }
             let orig_ptr = INNER_DELETE_ORIG.load(Ordering::Acquire);
             let orig: WglDeleteContextFn = unsafe { std::mem::transmute(orig_ptr) };
             let res = unsafe { orig(hglrc) };
@@ -2475,6 +2493,7 @@ mod tests {
         impl Drop for InnerDeleteGuard {
             fn drop(&mut self) {
                 SIMULATE_RECYCLE_FOR.store(0, Ordering::Release);
+                SIMULATE_DELETE_FAILURE.store(false, Ordering::Release);
                 let _ = crate::stop();
                 {
                     let mut active = ACTIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2496,6 +2515,7 @@ mod tests {
         let ctx_epoch_before = CONTEXT_EPOCH.load(Ordering::Acquire);
 
         // 1) Failed wglDeleteContext (context is still current on main thread) must restore TRACKED_HGLRC.
+        SIMULATE_DELETE_FAILURE.store(true, Ordering::Release);
         std::thread::spawn(move || unsafe {
             assert_eq!(
                 wglDeleteContext(live_hglrc as *mut c_void),
@@ -2505,6 +2525,7 @@ mod tests {
         })
         .join()
         .expect("join failing deleter");
+        SIMULATE_DELETE_FAILURE.store(false, Ordering::Release);
         assert_eq!(
             TRACKED_HGLRC.load(Ordering::Acquire),
             live_hglrc,
@@ -3019,7 +3040,8 @@ mod tests {
                 let wnd = TestGlContext::new(320, 240);
                 let wgl_swap_buffers = wgl_swap_buffers_fn();
                 while !stop_render_bg.load(Ordering::Acquire) {
-                    assert_ne!(unsafe { wgl_swap_buffers(wnd.hdc) }, 0);
+                    // Frame pump only: Mesa (CI) returns FALSE when nothing was drawn.
+                    unsafe { wgl_swap_buffers(wnd.hdc) };
                     swaps_bg.fetch_add(1, Ordering::AcqRel);
                     std::thread::sleep(Duration::from_millis(1));
                 }
